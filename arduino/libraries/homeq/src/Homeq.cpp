@@ -186,6 +186,15 @@ String readStatus(const uint8_t& i) {
   return Control::isInputActive(i) ? closedStatus : openStatus;
 }
 
+unsigned long stableTime(const uint8_t& i) {
+  return channelTypes[i] == DeviceType::LIGHT ? 0 : inputStableTime;
+}
+
+String confirmedStatus(const uint8_t& i) {
+  if (channelTypes[i] == DeviceType::LIGHT) return readStatus(i);
+  return millis() - readingTimers[i] >= stableTime(i) ? readings[i] : prevStatuses[i];
+}
+
 time_t clockTime() {
   time_t now = time(nullptr);
   return now >= validTime ? now : 0;
@@ -234,7 +243,7 @@ void runRequest(JsonDocument& doc, int16_t i) {
   doc.clear();
   if (!msgId.isEmpty()) doc["id"] = msgId;
   doc["success"] = success;
-  if (success) doc[status] = readStatus(i);
+  if (success) doc[status] = confirmedStatus(i);
 }
 
 void handleMqttRequest(JsonDocument& doc, uint8_t i) {
@@ -271,13 +280,12 @@ void handleSwitches() {
 
 void handleStatusChanges() {
   for (uint8_t i = 0; i < channelCount; i++) {
-    unsigned long stableTime = channelTypes[i] == DeviceType::LIGHT ? 0 : inputStableTime;
     String reading = readStatus(i);
     if (reading != readings[i]) {
       readings[i] = reading;
       readingTimers[i] = millis();
       changeTimes[i] = clockTime();
-    } else if (reading != prevStatuses[i] && millis() - readingTimers[i] >= stableTime) {
+    } else if (reading != prevStatuses[i] && millis() - readingTimers[i] >= stableTime(i)) {
       StaticJsonDocument<256> doc;
       doc[status] = reading;
       doc["prevStatus"] = prevStatuses[i];
@@ -327,8 +335,9 @@ void handleRecovery() {
 void onMqttConnect(bool firstConnect) {
   for (uint8_t i = 0; i < channelCount; i++) {
     StaticJsonDocument<256> doc;
-    doc[status] = readStatus(i);
-    if (firstConnect) prevStatuses[i] = doc[status].as<String>();
+    String current = confirmedStatus(i);
+    doc[status] = current;
+    if (firstConnect) prevStatuses[i] = current;
     doc[mode] = "connect";
     time_t now = clockTime();
     if (now > 0) doc[timeKey] = (unsigned long)now;
