@@ -25,6 +25,8 @@ const unsigned long offlineTime = 4UL * 60 * 60 * 1000;
 const unsigned long blinkTime = 5000;
 const unsigned long retiredBlinkTime = 600;
 const unsigned long inputStableTime = 2000;
+const unsigned long inputSampleTime = 20;
+const uint16_t inputStableSamples = inputStableTime / inputSampleTime;
 const unsigned long switchStableTime = 50;
 const unsigned long handoverTime = 5000;
 const uint8_t recentIdCount = 8;
@@ -47,8 +49,9 @@ bool retired = false;
 unsigned long offlineTimer = 0;
 unsigned long blinkTimer = 0;
 String* prevStatuses;
-String* readings;
-unsigned long* readingTimers;
+String* stableStatuses;
+uint16_t* levels;
+unsigned long sampleTimer = 0;
 String* causes;
 unsigned long* remoteTimers;
 time_t* changeTimes;
@@ -186,13 +189,8 @@ String readStatus(const uint8_t& i) {
   return Control::isInputActive(i) ? closedStatus : openStatus;
 }
 
-unsigned long stableTime(const uint8_t& i) {
-  return channelTypes[i] == DeviceType::LIGHT ? 0 : inputStableTime;
-}
-
 String confirmedStatus(const uint8_t& i) {
-  if (channelTypes[i] == DeviceType::LIGHT) return readStatus(i);
-  return millis() - readingTimers[i] >= stableTime(i) ? readings[i] : prevStatuses[i];
+  return channelTypes[i] == DeviceType::LIGHT ? readStatus(i) : stableStatuses[i];
 }
 
 time_t clockTime() {
@@ -278,22 +276,37 @@ void handleSwitches() {
   }
 }
 
-void handleStatusChanges() {
+void sampleInputs() {
+  bool due = millis() - sampleTimer >= inputSampleTime;
+  if (due) sampleTimer = millis();
   for (uint8_t i = 0; i < channelCount; i++) {
+    bool light = channelTypes[i] == DeviceType::LIGHT;
+    if (!light && !due) continue;
     String reading = readStatus(i);
-    if (reading != readings[i]) {
-      readings[i] = reading;
-      readingTimers[i] = millis();
-      changeTimes[i] = clockTime();
-    } else if (reading != prevStatuses[i] && millis() - readingTimers[i] >= stableTime(i)) {
-      StaticJsonDocument<256> doc;
-      doc[status] = reading;
-      doc["prevStatus"] = prevStatuses[i];
-      doc[causeKey] = changeCause(i);
-      if (changeTimes[i] > 0) doc[timeKey] = (unsigned long)changeTimes[i];
-      if (Mqtt::sendState(doc, i)) {
-        prevStatuses[i] = reading;
-      }
+    if (reading == stableStatuses[i]) {
+      if (levels[i] > 0) levels[i]--;
+      continue;
+    }
+    if (levels[i] == 0) changeTimes[i] = clockTime();
+    if (light || ++levels[i] >= inputStableSamples) {
+      stableStatuses[i] = reading;
+      levels[i] = 0;
+    }
+  }
+}
+
+void handleStatusChanges() {
+  sampleInputs();
+  for (uint8_t i = 0; i < channelCount; i++) {
+    String current = stableStatuses[i];
+    if (current == prevStatuses[i]) continue;
+    StaticJsonDocument<256> doc;
+    doc[status] = current;
+    doc["prevStatus"] = prevStatuses[i];
+    doc[causeKey] = changeCause(i);
+    if (changeTimes[i] > 0) doc[timeKey] = (unsigned long)changeTimes[i];
+    if (Mqtt::sendState(doc, i)) {
+      prevStatuses[i] = current;
     }
   }
 }
@@ -416,8 +429,8 @@ void Homeq::begin(const Board& b) {
   Http::init(handleHttpRequest, true);
 
   prevStatuses = new String[channelCount];
-  readings = new String[channelCount];
-  readingTimers = new unsigned long[channelCount];
+  stableStatuses = new String[channelCount];
+  levels = new uint16_t[channelCount];
   causes = new String[channelCount];
   remoteTimers = new unsigned long[channelCount];
   changeTimes = new time_t[channelCount];
@@ -426,8 +439,8 @@ void Homeq::begin(const Board& b) {
   switchTimers = new unsigned long[channelCount];
   for (uint8_t i = 0; i < channelCount; i++) {
     prevStatuses[i] = readStatus(i);
-    readings[i] = prevStatuses[i];
-    readingTimers[i] = millis();
+    stableStatuses[i] = prevStatuses[i];
+    levels[i] = 0;
     causes[i] = inputCause;
     remoteTimers[i] = 0;
     changeTimes[i] = 0;

@@ -4,6 +4,7 @@
 
 namespace {
 const time_t validTime = 1700000000;
+const uint16_t keepAliveSeconds = 10;
 
 Mqtt::CallbackFunction mqttCallback;
 Mqtt::ConnectFunction connectCallback;
@@ -111,6 +112,7 @@ void Mqtt::init(CallbackFunction function, ConnectFunction onConnect, RetireFunc
 #endif
   client.setServer(broker.c_str(), 8883);
   client.setSocketTimeout(5);
+  client.setKeepAlive(keepAliveSeconds);
   mqttCallback = function;
   connectCallback = onConnect;
   retireCallback = onRetire;
