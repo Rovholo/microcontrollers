@@ -5,6 +5,11 @@
 namespace {
 const time_t validTime = 1700000000;
 const uint16_t keepAliveSeconds = 10;
+const uint16_t brokerPort = 8883;
+#ifdef ESP8266
+const uint16_t tlsBufferSize = 1024;
+bool tlsSized = false;
+#endif
 
 Mqtt::CallbackFunction mqttCallback;
 Mqtt::ConnectFunction connectCallback;
@@ -38,6 +43,12 @@ int lastSslError(char* text, size_t length) {
 #endif
 }
 
+void clearPendingBroker() {
+  Persistence::remove(Persistence::PENDING_BROKER);
+  Persistence::remove(Persistence::PENDING_USER);
+  Persistence::remove(Persistence::PENDING_PASSWORD);
+}
+
 bool lookup(const String& host, IPAddress& ip) {
 #ifdef ESP8266
   return WiFi.hostByName(host.c_str(), ip, 2000);
@@ -53,7 +64,7 @@ String Mqtt::topic(const String& kind, uint8_t index) {
 }
 
 void Mqtt::handleConnection() {
-  if (retired || isConnected()) return;
+  if (retired || isConnected() || WiFi.status() != WL_CONNECTED) return;
   time_t now = time(nullptr);
   if (now < validTime) return;
   if (retryDelay > 0 && millis() - retryTimer < retryDelay) return;
@@ -62,8 +73,19 @@ void Mqtt::handleConnection() {
   secureClient.setX509Time(now);
 #endif
   IPAddress brokerIp;
-  if (lookup(broker, brokerIp) && connect()) {
+  bool reachable = lookup(broker, brokerIp);
+#ifdef ESP8266
+  if (reachable && !tlsSized) {
+    tlsSized = true;
+    if (BearSSL::WiFiClientSecure::probeMaxFragmentLength(brokerIp, brokerPort, tlsBufferSize)) {
+      secureClient.setBufferSizes(tlsBufferSize, tlsBufferSize);
+      Serial.println("TLS buffers set to " + String(tlsBufferSize));
+    }
+  }
+#endif
+  if (reachable && connect()) {
     Serial.println("MQTT connected, checking owner");
+    if (switching) keepNewBroker();
     retryDelay = 0;
     for (uint8_t i = 0; i < channelCount; i++) {
       client.subscribe(topic("owner", i).c_str(), 1);
@@ -90,9 +112,12 @@ void Mqtt::finishConnect() {
 
 void Mqtt::init(CallbackFunction function, ConnectFunction onConnect, RetireFunction onRetire,
                 const String* ids, uint8_t count, bool legacyIds, const String& board) {
-  broker = Persistence::get(Persistence::MQTT_BROKER);
-  username = Persistence::get(Persistence::MQTT_USER);
-  password = Persistence::get(Persistence::MQTT_PASSWORD);
+  switching = Persistence::has(Persistence::PENDING_BROKER);
+  broker = Persistence::get(switching ? Persistence::PENDING_BROKER : Persistence::MQTT_BROKER);
+  username = Persistence::get(switching ? Persistence::PENDING_USER : Persistence::MQTT_USER);
+  password = Persistence::get(switching ? Persistence::PENDING_PASSWORD : Persistence::MQTT_PASSWORD);
+  switchStart = millis();
+  if (switching) Serial.println("trying new broker " + broker);
   home = "home/" + Persistence::get(Persistence::HOME_ID);
   channelIds = ids;
   channelCount = count;
@@ -110,7 +135,7 @@ void Mqtt::init(CallbackFunction function, ConnectFunction onConnect, RetireFunc
 #else
   secureClient.setCACert(trustAnchors.c_str());
 #endif
-  client.setServer(broker.c_str(), 8883);
+  client.setServer(broker.c_str(), brokerPort);
   client.setSocketTimeout(5);
   client.setKeepAlive(keepAliveSeconds);
   mqttCallback = function;
@@ -164,7 +189,30 @@ bool Mqtt::announceReset(unsigned long waitTime) {
   return sent;
 }
 
+void Mqtt::keepNewBroker() {
+  switching = false;
+  Persistence::set(Persistence::MQTT_BROKER, broker);
+  Persistence::set(Persistence::MQTT_USER, username);
+  Persistence::set(Persistence::MQTT_PASSWORD, password);
+  clearPendingBroker();
+  Persistence::save();
+  Serial.println("new broker kept");
+}
+
+void Mqtt::dropNewBroker() {
+  clearPendingBroker();
+  Persistence::save();
+  Serial.println("new broker never connected, going back to the old one");
+  delay(500);
+  ESP.restart();
+}
+
+String Mqtt::brokerName() {
+  return broker;
+}
+
 void Mqtt::poll() {
+  if (switching && !isConnected() && millis() - switchStart >= switchTime) dropNewBroker();
   handleConnection();
   if (!isConnected()) return;
   client.loop();

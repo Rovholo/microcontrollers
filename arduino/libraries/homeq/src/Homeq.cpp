@@ -21,7 +21,7 @@ const String idx = "index";
 const String garageDoorType = "garage_door";
 const String lightType = "light";
 const String sensorType = "sensor";
-const unsigned long offlineTime = 4UL * 60 * 60 * 1000;
+const unsigned long offlineTime = 10UL * 60 * 1000;
 const unsigned long blinkTime = 5000;
 const unsigned long retiredBlinkTime = 600;
 const unsigned long inputStableTime = 2000;
@@ -35,6 +35,8 @@ const unsigned long remoteCauseTime = 60 * 1000;
 const unsigned long resetAnnounceTime = 5000;
 const time_t validTime = 1700000000;
 const String causeKey = "cause";
+const String brokerKey = "broker";
+const String mqttKey = "mqtt";
 const String timeKey = "ts";
 const String remoteCause = "remote";
 const String inputCause = "input";
@@ -219,6 +221,22 @@ bool isRepeat(const String& id) {
   return false;
 }
 
+void setLight(const uint8_t& i, bool lightOn) {
+  Control::relaySet(i, lightOn);
+  String states;
+  for (uint8_t c = 0; c < channelCount; c++) {
+    states += channelTypes[c] == DeviceType::LIGHT && Control::isRelayOn(c) ? '1' : '0';
+  }
+  if (states != Persistence::get(Persistence::LIGHTS)) Persistence::persist(Persistence::LIGHTS, states);
+}
+
+void restoreLights() {
+  String states = Persistence::get(Persistence::LIGHTS);
+  for (uint8_t i = 0; i < channelCount && i < states.length(); i++) {
+    if (channelTypes[i] == DeviceType::LIGHT && states[i] == '1') Control::relaySet(i, true);
+  }
+}
+
 void runRequest(JsonDocument& doc, int16_t i) {
   Serial.print("request for channel " + String(i) + ": ");
   serializeJson(doc, Serial);
@@ -233,7 +251,7 @@ void runRequest(JsonDocument& doc, int16_t i) {
       if (!isRepeat(msgId) && Control::relayPulse(i)) markRemote(i);
     } else if (type == DeviceType::LIGHT && (requested == on || requested == off)) {
       if (Control::isRelayOn(i) != (requested == on)) markRemote(i);
-      Control::relaySet(i, requested == on);
+      setLight(i, requested == on);
     } else {
       success = false;
     }
@@ -242,6 +260,10 @@ void runRequest(JsonDocument& doc, int16_t i) {
   if (!msgId.isEmpty()) doc["id"] = msgId;
   doc["success"] = success;
   if (success) doc[status] = confirmedStatus(i);
+  if (success && requested == status) {
+    doc[brokerKey] = Mqtt::brokerName();
+    doc[mqttKey] = Mqtt::isConnected();
+  }
 }
 
 void handleMqttRequest(JsonDocument& doc, uint8_t i) {
@@ -271,7 +293,7 @@ void handleSwitches() {
     } else if (reading != switchStates[i] && millis() - switchTimers[i] >= switchStableTime) {
       switchStates[i] = reading;
       causes[i] = inputCause;
-      Control::relaySet(i, !Control::isRelayOn(i));
+      setLight(i, !Control::isRelayOn(i));
     }
   }
 }
@@ -337,11 +359,11 @@ void handleRecovery() {
     Control::ledBlink();
   }
   if (retired) return;
-  if (millis() - offlineTimer >= offlineTime) {
+  if (WiFi.status() == WL_CONNECTED) {
     offlineTimer = millis();
-    if (!Http::isConnected()) {
-      Control::restart();
-    }
+  } else if (millis() - offlineTimer >= offlineTime) {
+    Serial.println("WiFi lost for too long");
+    Control::restart();
   }
 }
 
@@ -363,6 +385,7 @@ void onRetire(const String& owner) {
   for (uint8_t i = 0; i < Control::channelCount(); i++) {
     Control::relaySet(i, false);
   }
+  Persistence::persist(Persistence::LIGHTS, "");
   Http::stopMdns();
   Serial.println("retired: board " + owner + " now runs this device. Hold reset for 5 seconds to set it up again");
 }
@@ -418,11 +441,13 @@ void Homeq::begin(const Board& b) {
   if (Persistence::get(Persistence::ACTIVE).toInt() == 0) {
     provision();
     Lan::stationOnly();
+    loadChannels();
   } else {
+    loadChannels();
+    restoreLights();
     Lan::stationOnly();
     Lan::connectWifi(Persistence::get(Persistence::WIFI_SSID), Persistence::get(Persistence::WIFI_PASSWORD));
   }
-  loadChannels();
   for (uint8_t i = 0; i < channelCount; i++) {
     Serial.println("channel " + String(i) + ": " + channelIds[i] + " " + typeName(channelTypes[i]));
   }
@@ -456,6 +481,7 @@ void Homeq::begin(const Board& b) {
 
 void Homeq::loop() {
   Http::poll();
+  if (Http::restartRequested()) Control::restart();
   if (!retired) {
     Mqtt::poll();
     handleSwitches();

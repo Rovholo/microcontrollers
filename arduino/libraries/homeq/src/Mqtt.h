@@ -32,11 +32,15 @@ private:
   inline static const unsigned long maxRetryDelay = 60 * 1000;
   inline static unsigned long retryTimer = 0;
   inline static unsigned long retryDelay = 0;
+  inline static bool switching = false;
+  inline static unsigned long switchStart = 0;
+  inline static const unsigned long switchTime = 5 * 60 * 1000;
   static void handleConnection();
   static void finishConnect();
   static bool connect();
-  static bool isConnected();
   static String topic(const String& kind, uint8_t index);
+  static void keepNewBroker();
+  static void dropNewBroker();
 public:
   typedef void (*CallbackFunction)(JsonDocument& doc, uint8_t channel);
   typedef void (*ConnectFunction)(bool firstConnect);
@@ -48,6 +52,8 @@ public:
   static bool sendState(const JsonDocument& doc, uint8_t channel);
   static bool send(const String& topic, const String& payload, bool retained = false);
   static bool isRetired();
+  static bool isConnected();
+  static String brokerName();
   static bool announceReset(unsigned long waitTime);
 };
 

@@ -17,6 +17,7 @@ Http::CallbackFunction callback;
 bool signedOnly = false;
 
 const String JSON_CONTENT_TYPE = "application/json";
+const String FAILURE_JSON = "{\"success\":false}";
 const uint8_t nonceCount = 8;
 const unsigned long nonceTime = 10 * 1000;
 String nonces[nonceCount];
@@ -26,6 +27,9 @@ const unsigned long secretWindow = 10 * 60 * 1000;
 bool secretWindowClosed = false;
 unsigned long secretWindowStart = 0;
 bool serverStarted = false;
+const unsigned long restartDelay = 1000;
+bool restartPending = false;
+unsigned long restartTimer = 0;
 bool mdnsStarted = false;
 String about;
 
@@ -115,9 +119,13 @@ String newNonce() {
   return nonce;
 }
 
+String successWithNonce() {
+  return "{\"success\":true,\"nonce\":\"" + newNonce() + "\"}";
+}
+
 void handleNonce() {
   if (!signedOnly) {
-    server.send(404, JSON_CONTENT_TYPE, "{\"success\":false}");
+    server.send(404, JSON_CONTENT_TYPE, FAILURE_JSON);
     return;
   }
   server.send(200, JSON_CONTENT_TYPE, "{\"nonce\":\"" + newNonce() + "\"}");
@@ -125,7 +133,7 @@ void handleNonce() {
 
 void handleAbout() {
   if (signedOnly || about.isEmpty()) {
-    server.send(404, JSON_CONTENT_TYPE, "{\"success\":false}");
+    server.send(404, JSON_CONTENT_TYPE, FAILURE_JSON);
     return;
   }
   server.send(200, JSON_CONTENT_TYPE, about);
@@ -133,45 +141,88 @@ void handleAbout() {
 
 void handleSecret() {
   if (!signedOnly) {
-    server.send(404, JSON_CONTENT_TYPE, "{\"success\":false}");
+    server.send(404, JSON_CONTENT_TYPE, FAILURE_JSON);
     return;
   }
   if (!server.hasHeader("Authorization") || server.header("Authorization") != "Basic " + Persistence::getToken()) {
-    server.send(401, JSON_CONTENT_TYPE, "{\"success\":false}");
+    server.send(401, JSON_CONTENT_TYPE, FAILURE_JSON);
     return;
   }
   if (isSecret(Persistence::get(Persistence::SECRET))) {
-    server.send(409, JSON_CONTENT_TYPE, "{\"success\":false}");
+    server.send(409, JSON_CONTENT_TYPE, FAILURE_JSON);
     return;
   }
   if (secretWindowClosed) {
-    server.send(403, JSON_CONTENT_TYPE, "{\"success\":false}");
+    server.send(403, JSON_CONTENT_TYPE, FAILURE_JSON);
     return;
   }
   StaticJsonDocument<256> doc;
   String secret = deserializeJson(doc, server.arg("plain")) ? "" : doc["secret"] | "";
   if (!isSecret(secret)) {
-    server.send(400, JSON_CONTENT_TYPE, "{\"success\":false}");
+    server.send(400, JSON_CONTENT_TYPE, FAILURE_JSON);
     return;
   }
   Persistence::persist(Persistence::SECRET, secret);
   server.send(200, JSON_CONTENT_TYPE, "{\"success\":true}");
 }
 
+void handleRekey() {
+  String body = server.arg("plain");
+  if (!signedOnly || !isAuthorized(body)) {
+    server.send(401, JSON_CONTENT_TYPE, FAILURE_JSON);
+    return;
+  }
+  StaticJsonDocument<256> doc;
+  String secret = deserializeJson(doc, body) ? "" : doc["secret"] | "";
+  if (!isSecret(secret)) {
+    server.send(400, JSON_CONTENT_TYPE, FAILURE_JSON);
+    return;
+  }
+  if (secret != Persistence::get(Persistence::SECRET)) Persistence::persist(Persistence::SECRET, secret);
+  server.send(200, JSON_CONTENT_TYPE, successWithNonce());
+}
+
+void handleBroker() {
+  String body = server.arg("plain");
+  if (!signedOnly || !isAuthorized(body)) {
+    server.send(401, JSON_CONTENT_TYPE, FAILURE_JSON);
+    return;
+  }
+  StaticJsonDocument<384> doc;
+  if (deserializeJson(doc, body)) {
+    server.send(400, JSON_CONTENT_TYPE, FAILURE_JSON);
+    return;
+  }
+  String broker = doc[Persistence::MQTT_BROKER] | "";
+  String user = doc[Persistence::MQTT_USER] | "";
+  String password = doc[Persistence::MQTT_PASSWORD] | "";
+  if (broker.isEmpty() || user.isEmpty()) {
+    server.send(400, JSON_CONTENT_TYPE, FAILURE_JSON);
+    return;
+  }
+  Persistence::set(Persistence::PENDING_BROKER, broker);
+  Persistence::set(Persistence::PENDING_USER, user);
+  Persistence::set(Persistence::PENDING_PASSWORD, password);
+  Persistence::save();
+  server.send(200, JSON_CONTENT_TYPE, successWithNonce());
+  restartPending = true;
+  restartTimer = millis();
+}
+
 void handleRequest() {
   if (server.method() != HTTP_POST) {
-    server.send(405, JSON_CONTENT_TYPE, "{\"success\":false}");
+    server.send(405, JSON_CONTENT_TYPE, FAILURE_JSON);
     return;
   }
   String body = server.arg("plain");
   if (!isAuthorized(body)) {
-    server.send(401, JSON_CONTENT_TYPE, "{\"success\":false}");
+    server.send(401, JSON_CONTENT_TYPE, FAILURE_JSON);
     return;
   }
-  StaticJsonDocument<1024> doc;
+  StaticJsonDocument<512> doc;
   DeserializationError error = deserializeJson(doc, body);
   if (error) {
-    server.send(400, JSON_CONTENT_TYPE, "{\"success\":false}");
+    server.send(400, JSON_CONTENT_TYPE, FAILURE_JSON);
     return;
   }
   callback(doc);
@@ -180,15 +231,6 @@ void handleRequest() {
   serializeJson(doc, resp);
   server.send(200, JSON_CONTENT_TYPE, resp);
 }
-}
-
-bool Http::isConnected() {
-  IPAddress testIP;
-#ifdef ESP8266
-  return WiFi.hostByName("www.google.com", testIP, 2000);
-#else
-  return WiFi.hostByName("www.google.com", testIP);
-#endif
 }
 
 void Http::init(CallbackFunction function, bool requireSignature) {
@@ -200,6 +242,8 @@ void Http::init(CallbackFunction function, bool requireSignature) {
     server.on("/nonce", HTTP_GET, handleNonce);
     server.on("/about", HTTP_GET, handleAbout);
     server.on("/secret", HTTP_POST, handleSecret);
+    server.on("/rekey", HTTP_POST, handleRekey);
+    server.on("/broker", HTTP_POST, handleBroker);
     server.on("/", handleRequest);
     server.begin();
     serverStarted = true;
@@ -209,6 +253,10 @@ void Http::init(CallbackFunction function, bool requireSignature) {
 
 void Http::setAbout(const String& json) {
   about = json;
+}
+
+bool Http::restartRequested() {
+  return restartPending && millis() - restartTimer >= restartDelay;
 }
 
 void Http::stopMdns() {

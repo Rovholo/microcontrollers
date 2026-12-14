@@ -1,24 +1,15 @@
 #include "Lan.h"
 
-namespace {
-int16_t findNetwork(const String& ssid) {
-  int16_t found = -1;
-  int16_t count = WiFi.scanComplete();
-  for (int16_t i = 0; i < count; i++) {
-    if (WiFi.SSID(i) == ssid && (found < 0 || WiFi.RSSI(i) > WiFi.RSSI(found))) found = i;
-  }
-  return found;
-}
-}
-
 bool Lan::connectWifi(const String& ssid, const String& password) {
   Serial.println("Wifi Connecting");
-  int16_t network = findNetwork(ssid);
-  if (network >= 0) {
-    WiFi.begin(ssid, password, WiFi.channel(network), WiFi.BSSID(network));
-  } else {
-    WiFi.begin(ssid, password);
-  }
+#ifdef ESP8266
+  WiFi.setSleepMode(WIFI_NONE_SLEEP);
+#else
+  WiFi.setSleep(false);
+  WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);
+  WiFi.setSortMethod(WIFI_CONNECT_AP_BY_SIGNAL);
+#endif
+  WiFi.begin(ssid, password);
   unsigned long prevTime = millis();
   while (WiFi.status() != WL_CONNECTED) {
     if (millis() - prevTime >= 10 * 1000) {

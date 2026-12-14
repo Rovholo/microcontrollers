@@ -69,6 +69,14 @@ String Persistence::get(const String& key) {
   return settings[key].as<String>();
 }
 
+void Persistence::remove(const String& key) {
+  settings.remove(key);
+}
+
+bool Persistence::has(const String& key) {
+  return !settings[key].isNull() && !settings[key].as<String>().isEmpty();
+}
+
 void Persistence::set(const String& key, const String& value) {
   settings[key] = value;
   if (key == ID || key == HOME_ID) token = "";
