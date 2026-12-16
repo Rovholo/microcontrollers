@@ -30,6 +30,9 @@ bool restartPending = false;
 unsigned long restartTimer = 0;
 bool mdnsStarted = false;
 String about;
+const unsigned int maxSettingLength = 64;
+const uint32_t maxPort = 65535;
+bool homeAssistantChanged = false;
 
 String toHex(const uint8_t* bytes, size_t length) {
   const char* digits = "0123456789abcdef";
@@ -177,6 +180,45 @@ void handleBroker() {
   restartTimer = millis();
 }
 
+void handleHomeAssistant() {
+  String body = server.arg("plain");
+  if (!signedOnly || !isAuthorized(body)) {
+    server.send(401, JSON_CONTENT_TYPE, FAILURE_JSON);
+    return;
+  }
+  StaticJsonDocument<384> doc;
+  if (deserializeJson(doc, body)) {
+    server.send(400, JSON_CONTENT_TYPE, FAILURE_JSON);
+    return;
+  }
+  bool hasLogin = doc.containsKey(Persistence::HA_BROKER);
+  bool hasSwitch = doc[Persistence::HA_ENABLED].is<bool>();
+  String broker = doc[Persistence::HA_BROKER] | "";
+  uint32_t port = doc[Persistence::HA_PORT] | 0;
+  String user = doc[Persistence::HA_USER] | "";
+  String password = doc[Persistence::HA_PASSWORD] | "";
+  bool tooLong = broker.length() > maxSettingLength || user.length() > maxSettingLength || password.length() > maxSettingLength;
+  if ((!hasLogin && !hasSwitch) || tooLong || (!broker.isEmpty() && (port == 0 || port > maxPort))) {
+    server.send(400, JSON_CONTENT_TYPE, FAILURE_JSON);
+    return;
+  }
+  if (hasLogin && broker.isEmpty()) {
+    Persistence::remove(Persistence::HA_BROKER);
+    Persistence::remove(Persistence::HA_PORT);
+    Persistence::remove(Persistence::HA_USER);
+    Persistence::remove(Persistence::HA_PASSWORD);
+  } else if (hasLogin) {
+    Persistence::set(Persistence::HA_BROKER, broker);
+    Persistence::set(Persistence::HA_PORT, String(port));
+    Persistence::set(Persistence::HA_USER, user);
+    Persistence::set(Persistence::HA_PASSWORD, password);
+  }
+  if (hasSwitch) Persistence::set(Persistence::HA_ENABLED, String(doc[Persistence::HA_ENABLED].as<bool>()));
+  Persistence::save();
+  homeAssistantChanged = true;
+  server.send(200, JSON_CONTENT_TYPE, successWithNonce());
+}
+
 void handleRequest() {
   if (server.method() != HTTP_POST) {
     server.send(405, JSON_CONTENT_TYPE, FAILURE_JSON);
@@ -213,6 +255,7 @@ void Http::init(CallbackFunction function, bool requireSignature) {
     server.on("/about", HTTP_GET, handleAbout);
     server.on("/rekey", HTTP_POST, handleRekey);
     server.on("/broker", HTTP_POST, handleBroker);
+    server.on("/homeassistant", HTTP_POST, handleHomeAssistant);
     server.on("/", handleRequest);
     server.begin();
     serverStarted = true;
@@ -222,6 +265,12 @@ void Http::init(CallbackFunction function, bool requireSignature) {
 
 void Http::setAbout(const String& json) {
   about = json;
+}
+
+bool Http::takeHomeAssistantChange() {
+  bool changed = homeAssistantChanged;
+  homeAssistantChanged = false;
+  return changed;
 }
 
 bool Http::restartRequested() {

@@ -22,6 +22,7 @@ public:
   static void setAbout(const String& json);
   static void stopMdns();
   static bool restartRequested();
+  static bool takeHomeAssistantChange();
 };
 
 #endif

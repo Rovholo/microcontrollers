@@ -2,6 +2,7 @@
 #include "Persistence.h"
 #include "Control.h"
 #include "Mqtt.h"
+#include "LocalMqtt.h"
 #include "Http.h"
 #include "Lan.h"
 #include "BleSetup.h"
@@ -47,6 +48,9 @@ const String remoteCause = "remote";
 const String inputCause = "input";
 const String overheatCause = "overheat";
 const String overheatedKey = "overheated";
+const String homeAssistantKey = "homeAssistant";
+const String homeAssistantEnabledKey = "homeAssistantEnabled";
+const unsigned long garageCommandGuard = 15 * 1000;
 
 const Board* board = nullptr;
 String boardId;
@@ -280,7 +284,22 @@ void runRequest(JsonDocument& doc, int16_t i) {
   if (success && requested == status) {
     doc[brokerKey] = Mqtt::brokerName();
     doc[mqttKey] = Mqtt::isConnected();
+    doc[homeAssistantKey] = LocalMqtt::isConnected();
+    doc[homeAssistantEnabledKey] = LocalMqtt::isAllowed();
   }
+}
+
+void handleLocalCommand(uint8_t i, const String& command) {
+  StaticJsonDocument<256> doc;
+  if (channelTypes[i] == DeviceType::GARAGE_DOOR) {
+    String wanted = command == LocalMqtt::OPEN_COMMAND ? openStatus : command == LocalMqtt::CLOSE_COMMAND ? closedStatus : "";
+    bool recent = remoteTimers[i] != 0 && millis() - remoteTimers[i] < garageCommandGuard;
+    if (wanted.isEmpty() || stableStatuses[i] == wanted || recent) return;
+    doc[action] = operate;
+  } else {
+    doc[action] = command;
+  }
+  runRequest(doc, i);
 }
 
 void handleMqttRequest(JsonDocument& doc, uint8_t i) {
@@ -381,6 +400,15 @@ void handleStatusChanges() {
   }
 }
 
+void handleHomeAssistant() {
+  if (Http::takeHomeAssistantChange()) LocalMqtt::configure();
+  LocalMqtt::poll();
+  for (uint8_t i = 0; i < channelCount; i++) {
+    LocalMqtt::syncState(i, stableStatuses[i]);
+  }
+  LocalMqtt::syncTemperature(Thermal::temperature(), Control::relaysBlocked());
+}
+
 void handleButton() {
   switch (Control::checkButton()) {
     case ButtonEvent::PRESS:
@@ -435,6 +463,7 @@ void onRetire(const String& owner) {
   Persistence::saveLights("");
   savedLights = "";
   Http::stopMdns();
+  LocalMqtt::stop();
   Serial.println("retired: board " + owner + " now runs this device. Hold reset for 5 seconds to set it up again");
 }
 
@@ -529,6 +558,7 @@ void Homeq::begin(const Board& b) {
   blinkTimer = millis();
   switchTicker.attach_ms(switchSampleTime, sampleSwitches);
   Mqtt::init(handleMqttRequest, onMqttConnect, onRetire, channelIds, legacyIds ? 1 : channelCount, legacyIds, boardId);
+  LocalMqtt::init(handleLocalCommand, boardId, channelTypes, channelCount, board->temperaturePin != 0);
   Serial.println("init done");
 }
 
@@ -540,6 +570,7 @@ void Homeq::loop() {
     Mqtt::poll();
     handleSwitches();
     handleStatusChanges();
+    handleHomeAssistant();
   }
   handleRecovery();
 }
