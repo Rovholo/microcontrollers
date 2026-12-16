@@ -51,6 +51,15 @@ const String overheatedKey = "overheated";
 const String homeAssistantKey = "homeAssistant";
 const String homeAssistantEnabledKey = "homeAssistantEnabled";
 const unsigned long garageCommandGuard = 15 * 1000;
+const unsigned long memoryLogTime = 10UL * 60 * 1000;
+const unsigned long mqttStuckTime = 10UL * 60 * 1000;
+#ifdef ESP8266
+const uint32_t lowBlock = 8 * 1024;
+const uint32_t criticalBlock = 3 * 1024;
+#else
+const uint32_t lowBlock = 32 * 1024;
+const uint32_t criticalBlock = 12 * 1024;
+#endif
 
 const Board* board = nullptr;
 String boardId;
@@ -60,6 +69,7 @@ uint8_t channelCount = 0;
 bool legacyIds = false;
 bool retired = false;
 unsigned long blinkTimer = 0;
+unsigned long memoryTimer = 0;
 String* prevStatuses;
 String* stableStatuses;
 uint16_t* levels;
@@ -178,7 +188,7 @@ void handleCredential(JsonDocument& doc) {
     doc["board"] = boardId;
     return;
   }
-  Serial.println("handleCredential: joining " + doc[Persistence::WIFI_SSID].as<String>());
+  Serial.printf("handleCredential: joining %s\n", doc[Persistence::WIFI_SSID].as<const char*>());
   bool connected = Lan::connectWifi(doc[Persistence::WIFI_SSID], doc[Persistence::WIFI_PASSWORD]);
   if (connected) {
     Persistence::set(Persistence::WIFI_SSID, doc[Persistence::WIFI_SSID]);
@@ -256,7 +266,7 @@ void restoreLights() {
 }
 
 void runRequest(JsonDocument& doc, int16_t i) {
-  Serial.print("request for channel " + String(i) + ": ");
+  Serial.printf("request for channel %d: ", i);
   serializeJson(doc, Serial);
   Serial.println("");
   String requested = doc[action] | "";
@@ -353,10 +363,10 @@ void handleTemperature() {
   if (hot == Control::relaysBlocked()) return;
   Control::blockRelays(hot);
   if (!hot) {
-    Serial.println("board cooled to " + String(Thermal::temperature(), 1) + " C, relays allowed again");
+    Serial.printf("board cooled to %.1f C, relays allowed again\n", Thermal::temperature());
     return;
   }
-  Serial.println("board overheated at " + String(Thermal::temperature(), 1) + " C, switching relays off");
+  Serial.printf("board overheated at %.1f C, switching relays off\n", Thermal::temperature());
   for (uint8_t i = 0; i < channelCount; i++) {
     if (!Control::isRelayOn(i)) continue;
     causes[i] = overheatCause;
@@ -428,6 +438,31 @@ void handleButton() {
   }
 }
 
+uint32_t largestFreeBlock() {
+#ifdef ESP8266
+  return ESP.getMaxFreeBlockSize();
+#else
+  return ESP.getMaxAllocHeap();
+#endif
+}
+
+void handleMemory() {
+  uint32_t largest = largestFreeBlock();
+  if (millis() - memoryTimer >= memoryLogTime) {
+    memoryTimer = millis();
+#ifdef ESP8266
+    Serial.printf("memory: %u free, largest block %u, fragmentation %u%%\n", ESP.getFreeHeap(), largest,
+                  ESP.getHeapFragmentation());
+#else
+    Serial.printf("memory: %u free, largest block %u\n", ESP.getFreeHeap(), largest);
+#endif
+  }
+  bool stuck = WiFi.status() == WL_CONNECTED && Mqtt::offlineTime() >= mqttStuckTime && largest < lowBlock;
+  if (largest >= criticalBlock && !stuck) return;
+  Serial.printf("memory too broken up for TLS (largest block %u), restarting\n", largest);
+  Control::restart();
+}
+
 void handleRecovery() {
   handleButton();
   if (millis() - blinkTimer >= (retired ? retiredBlinkTime : blinkTime)) {
@@ -435,6 +470,7 @@ void handleRecovery() {
     Control::ledBlink();
   }
   if (retired) return;
+  handleMemory();
   Lan::poll();
   if (Lan::offlineTime() >= offlineRestartTime) {
     Serial.println("WiFi lost for too long");
@@ -464,7 +500,7 @@ void onRetire(const String& owner) {
   savedLights = "";
   Http::stopMdns();
   LocalMqtt::stop();
-  Serial.println("retired: board " + owner + " now runs this device. Hold reset for 5 seconds to set it up again");
+  Serial.printf("retired: board %s now runs this device. Hold reset for 5 seconds to set it up again\n", owner.c_str());
 }
 
 String hotspotName() {
@@ -518,7 +554,7 @@ void Homeq::begin(const Board& b) {
   Thermal::init(b);
   Control::blockRelays(Thermal::isOverheated());
   boardId = readBoardId();
-  Serial.println("board " + boardId);
+  Serial.printf("board %s\n", boardId.c_str());
 
   if (Persistence::get(Persistence::ACTIVE).toInt() == 0) {
     provision();
@@ -531,7 +567,7 @@ void Homeq::begin(const Board& b) {
     Lan::connectWifi(Persistence::get(Persistence::WIFI_SSID), Persistence::get(Persistence::WIFI_PASSWORD));
   }
   for (uint8_t i = 0; i < channelCount; i++) {
-    Serial.println("channel " + String(i) + ": " + channelIds[i] + " " + typeName(channelTypes[i]));
+    Serial.printf("channel %d: %s %s\n", i, channelIds[i].c_str(), typeName(channelTypes[i]).c_str());
   }
   Http::init(handleHttpRequest, true);
 

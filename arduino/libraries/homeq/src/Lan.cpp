@@ -33,7 +33,7 @@ bool Lan::connectWifi(const String& ssid, const String& password) {
 
 void Lan::poll() {
   if (WiFi.status() == WL_CONNECTED) {
-    if (offline) Serial.println("WiFi back after " + String(offlineTime() / 1000) + "s and " + String(attempts) + " retries");
+    if (offline) Serial.printf("WiFi back after %lus and %u retries\n", offlineTime() / 1000, attempts);
     offline = false;
     return;
   }
@@ -53,7 +53,7 @@ void Lan::poll() {
     WiFi.reconnect();
     return;
   }
-  Serial.println("WiFi still down, rejoining " + ssid + " (retry " + String(attempts) + ")");
+  Serial.printf("WiFi still down, rejoining %s (retry %u)\n", ssid.c_str(), attempts);
   WiFi.disconnect(false, false);
   WiFi.begin(ssid, password);
 }
@@ -74,7 +74,7 @@ uint8_t Lan::scanChannel() {
       channel = WiFi.channel(i);
     }
   }
-  Serial.println("Hotspot channel " + String(channel));
+  Serial.printf("Hotspot channel %d\n", channel);
   return channel;
 }
 

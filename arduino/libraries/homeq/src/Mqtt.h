@@ -32,6 +32,11 @@ private:
   inline static const unsigned long maxRetryDelay = 60 * 1000;
   inline static unsigned long retryTimer = 0;
   inline static unsigned long retryDelay = 0;
+  inline static unsigned long connectedTimer = 0;
+  inline static String* stateTopics = nullptr;
+  inline static String* actionTopics = nullptr;
+  inline static String* ownerTopics = nullptr;
+  inline static String* reactionTopics = nullptr;
   inline static bool switching = false;
   inline static unsigned long switchStart = 0;
   inline static const unsigned long switchTime = 5 * 60 * 1000;
@@ -39,6 +44,8 @@ private:
   static void finishConnect();
   static bool connect();
   static String topic(const String& kind, uint8_t index);
+  static void buildTopics();
+  static int16_t channelOf(const String* topics, const char* topic);
   static void keepNewBroker();
   static void dropNewBroker();
 public:
@@ -48,9 +55,10 @@ public:
   static void init(CallbackFunction function, ConnectFunction onConnect, RetireFunction onRetire,
                    const String* ids, uint8_t count, bool legacyIds, const String& board);
   static void poll();
-  static void handleMessage(const String& topic, JsonDocument& doc);
+  static void handleMessage(const char* topic, JsonDocument& doc);
   static bool sendState(const JsonDocument& doc, uint8_t channel);
-  static bool send(const String& topic, const String& payload, bool retained = false);
+  static bool send(const char* topic, const JsonDocument& doc, bool retained = false);
+  static unsigned long offlineTime();
   static bool isRetired();
   static bool isConnected();
   static String brokerName();

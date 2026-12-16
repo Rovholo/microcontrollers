@@ -155,7 +155,7 @@ bool fromBase64(const String& text, uint8_t* out, size_t capacity, size_t& lengt
 }
 
 String failure(const char* reason) {
-  Serial.println(String("setup: ") + reason);
+  Serial.printf("setup: %s\n", reason);
   return String("{\"error\":\"") + reason + "\"}";
 }
 }

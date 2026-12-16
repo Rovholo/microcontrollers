@@ -34,7 +34,7 @@ void Persistence::init() {
 bool Persistence::load(const String& name) {
   if (!LittleFS.exists(name)) return false;
   if (deserializeJson(settings, read(name)) || !settings.is<JsonObject>()) {
-    Serial.println("Unreadable settings in " + name);
+    Serial.printf("Unreadable settings in %s\n", name.c_str());
     settings.clear();
     return false;
   }
@@ -44,7 +44,7 @@ bool Persistence::load(const String& name) {
 String Persistence::read(const String& name) {
   File file = LittleFS.open(name, "r");
   if (!file) {
-    Serial.println("Failed to open file for reading: " + name);
+    Serial.printf("Failed to open file for reading: %s\n", name.c_str());
     return "";
   }
   String s = file.readString();
@@ -56,13 +56,13 @@ void Persistence::write(const String& name, const String& text) {
   String temp = name + tempSuffix;
   File file = LittleFS.open(temp, "w");
   if (!file) {
-    Serial.println("Failed to open file for writing: " + temp);
+    Serial.printf("Failed to open file for writing: %s\n", temp.c_str());
     return;
   }
   size_t written = file.println(text);
   file.close();
   if (written < text.length() || !LittleFS.rename(temp, name)) {
-    Serial.println("Failed to write file: " + name);
+    Serial.printf("Failed to write file: %s\n", name.c_str());
   }
 }
 

@@ -25,7 +25,7 @@ void Thermal::init(const Board& b) {
     update();
   }
   readTimer = millis();
-  Serial.println("board temperature " + String(reading, 1) + " C, limit " + String(board->maxTemperature) + " C");
+  Serial.printf("board temperature %.1f C, limit %u C\n", reading, board->maxTemperature);
 }
 
 float Thermal::readTemperature() {

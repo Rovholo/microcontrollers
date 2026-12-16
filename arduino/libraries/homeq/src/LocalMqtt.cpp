@@ -16,6 +16,7 @@ const uint16_t socketTimeoutSeconds = 3;
 const unsigned long minRetryDelay = 5 * 1000;
 const unsigned long maxRetryDelay = 60 * 1000;
 const unsigned long temperatureTime = 60 * 1000;
+const unsigned int maxCommand = 16;
 const String idPrefix = "homeq_";
 const String topicRoot = "homeq/";
 const String discoveryPrefix = "homeassistant/";
@@ -49,6 +50,12 @@ bool temperatureSensor = false;
 bool allowed = false;
 bool enabled = false;
 String* published = nullptr;
+String* stateTopics = nullptr;
+String* setTopics = nullptr;
+String availabilityFull;
+String temperatureFull;
+String overheatedFull;
+String setFilter;
 unsigned long retryTimer = 0;
 unsigned long retryDelay = 0;
 unsigned long temperatureTimer = 0;
@@ -140,33 +147,26 @@ void publishTemperatureConfig() {
 }
 
 void receive(char* topic, byte* payload, unsigned int length) {
-  String name(topic);
-  String prefix = base + "/";
-  if (!name.startsWith(prefix) || !name.endsWith(setTopic)) return;
-  String index = name.substring(prefix.length(), name.length() - setTopic.length());
-  if (index.isEmpty()) return;
-  for (size_t k = 0; k < index.length(); k++) {
-    if (!isDigit(index[k])) return;
+  int16_t channel = -1;
+  for (uint8_t i = 0; i < channelCount; i++) {
+    if (strcmp(setTopics[i].c_str(), topic) == 0) channel = i;
   }
-  long channel = index.toInt();
-  if (channel >= channelCount) return;
-  String command;
-  command.reserve(length);
-  for (unsigned int k = 0; k < length; k++) {
-    command += (char)payload[k];
-  }
-  Serial.println("Home Assistant command for channel " + index + ": " + command);
-  commandCallback((uint8_t)channel, command);
+  if (channel < 0 || length > maxCommand) return;
+  char text[maxCommand + 1];
+  memcpy(text, payload, length);
+  text[length] = '\0';
+  Serial.printf("Home Assistant command for channel %d: %s\n", channel, text);
+  commandCallback((uint8_t)channel, String(text));
 }
 
 bool connect() {
   String clientId = idPrefix + boardId;
-  String availability = base + availabilityTopic;
+  const String& availability = availabilityFull;
   const char* name = user.isEmpty() ? nullptr : user.c_str();
   const char* secret = user.isEmpty() ? nullptr : password.c_str();
   if (!client.connect(clientId.c_str(), name, secret, availability.c_str(), 1, true, offline.c_str())) return false;
   client.publish(availability.c_str(), online.c_str(), true);
-  client.subscribe((base + "/+" + setTopic).c_str(), 1);
+  client.subscribe(setFilter.c_str(), 1);
   for (uint8_t i = 0; i < channelCount; i++) {
     publishChannelConfig(i);
     published[i] = "";
@@ -179,7 +179,7 @@ bool connect() {
 
 void disconnect() {
   if (!client.connected()) return;
-  client.publish((base + availabilityTopic).c_str(), offline.c_str(), true);
+  client.publish(availabilityFull.c_str(), offline.c_str(), true);
   client.disconnect();
 }
 }
@@ -192,6 +192,16 @@ void LocalMqtt::init(CommandFunction onCommand, const String& board, const Devic
   channelCount = count;
   temperatureSensor = hasTemperature;
   published = new String[count];
+  stateTopics = new String[count];
+  setTopics = new String[count];
+  for (uint8_t i = 0; i < count; i++) {
+    stateTopics[i] = base + "/" + String(i) + stateTopic;
+    setTopics[i] = base + "/" + String(i) + setTopic;
+  }
+  availabilityFull = base + availabilityTopic;
+  temperatureFull = base + temperatureTopic;
+  overheatedFull = base + overheatedTopic;
+  setFilter = base + "/+" + setTopic;
   client.setBufferSize(bufferSize);
   client.setKeepAlive(keepAliveSeconds);
   client.setSocketTimeout(socketTimeoutSeconds);
@@ -212,7 +222,7 @@ void LocalMqtt::configure() {
   if (!allowed && Persistence::has(Persistence::HA_BROKER)) Serial.println("Home Assistant turned off");
   if (!enabled) return;
   client.setServer(host.c_str(), port);
-  Serial.println("Home Assistant broker " + host + ":" + String(port));
+  Serial.printf("Home Assistant broker %s:%u\n", host.c_str(), port);
 }
 
 void LocalMqtt::stop() {
@@ -235,26 +245,26 @@ void LocalMqtt::poll() {
     return;
   }
   retryDelay = retryDelay == 0 ? minRetryDelay : min(retryDelay * 2, maxRetryDelay);
-  Serial.println("Home Assistant MQTT failed, rc=" + String(client.state()) + ", retrying in " + String(retryDelay / 1000) + "s");
+  Serial.printf("Home Assistant MQTT failed, rc=%d, retrying in %lus\n", client.state(), retryDelay / 1000);
 }
 
 void LocalMqtt::syncState(uint8_t channel, const String& state) {
   if (channel >= channelCount || !client.connected() || published[channel] == state) return;
-  String topic = base + "/" + String(channel) + stateTopic;
+  const String& topic = stateTopics[channel];
   if (client.publish(topic.c_str(), state.c_str(), true)) published[channel] = state;
 }
 
 void LocalMqtt::syncTemperature(float celsius, bool overheated) {
   if (!temperatureSensor || !client.connected()) return;
   if (!overheatSent || overheated != lastOverheated) {
-    String topic = base + overheatedTopic;
+    const String& topic = overheatedFull;
     if (client.publish(topic.c_str(), (overheated ? on : off).c_str(), true)) {
       overheatSent = true;
       lastOverheated = overheated;
     }
   }
   if (isnan(celsius) || (temperatureSent && millis() - temperatureTimer < temperatureTime)) return;
-  String topic = base + temperatureTopic;
+  const String& topic = temperatureFull;
   if (client.publish(topic.c_str(), String(celsius, 1).c_str(), true)) {
     temperatureSent = true;
     temperatureTimer = millis();

@@ -99,7 +99,7 @@ void BleSetup::begin(const String& name, const String& about, CallbackFunction f
   advertising->setScanResponse(true);
   BLEDevice::startAdvertising();
   started = true;
-  Serial.println("ble setup: advertising as " + name);
+  Serial.printf("ble setup: advertising as %s\n", name.c_str());
 }
 
 void BleSetup::poll() {

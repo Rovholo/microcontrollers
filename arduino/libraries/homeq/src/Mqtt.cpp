@@ -6,6 +6,7 @@ namespace {
 const time_t validTime = 1700000000;
 const uint16_t keepAliveSeconds = 10;
 const uint16_t brokerPort = 8883;
+const size_t maxPayload = 512;
 #ifdef ESP8266
 const uint16_t tlsBufferSize = 1024;
 bool tlsSized = false;
@@ -32,7 +33,7 @@ void receive(char* topic, byte* payload, unsigned int length) {
     Serial.println(error.c_str());
     return;
   }
-  Mqtt::handleMessage(String(topic), doc);
+  Mqtt::handleMessage(topic, doc);
 }
 
 int lastSslError(char* text, size_t length) {
@@ -63,6 +64,26 @@ String Mqtt::topic(const String& kind, uint8_t index) {
   return home + "/" + kind + "/" + channelIds[i];
 }
 
+void Mqtt::buildTopics() {
+  stateTopics = new String[channelCount];
+  actionTopics = new String[channelCount];
+  ownerTopics = new String[channelCount];
+  reactionTopics = new String[channelCount];
+  for (uint8_t i = 0; i < channelCount; i++) {
+    stateTopics[i] = topic("state", i);
+    actionTopics[i] = topic("action", i);
+    ownerTopics[i] = topic("owner", i);
+    reactionTopics[i] = topic("reaction", i);
+  }
+}
+
+int16_t Mqtt::channelOf(const String* topics, const char* topic) {
+  for (uint8_t i = 0; i < channelCount; i++) {
+    if (strcmp(topics[i].c_str(), topic) == 0) return i;
+  }
+  return -1;
+}
+
 void Mqtt::handleConnection() {
   if (retired || isConnected() || WiFi.status() != WL_CONNECTED) return;
   time_t now = time(nullptr);
@@ -79,7 +100,7 @@ void Mqtt::handleConnection() {
     tlsSized = true;
     if (BearSSL::WiFiClientSecure::probeMaxFragmentLength(brokerIp, brokerPort, tlsBufferSize)) {
       secureClient.setBufferSizes(tlsBufferSize, tlsBufferSize);
-      Serial.println("TLS buffers set to " + String(tlsBufferSize));
+      Serial.printf("TLS buffers set to %u\n", tlsBufferSize);
     }
   }
 #endif
@@ -88,7 +109,7 @@ void Mqtt::handleConnection() {
     if (switching) keepNewBroker();
     retryDelay = 0;
     for (uint8_t i = 0; i < channelCount; i++) {
-      client.subscribe(topic("owner", i).c_str(), 1);
+      client.subscribe(ownerTopics[i].c_str(), 1);
     }
     ownerPending = true;
     ownerTimer = millis();
@@ -96,14 +117,15 @@ void Mqtt::handleConnection() {
     retryDelay = retryDelay == 0 ? minRetryDelay : min(retryDelay * 2, maxRetryDelay);
     char sslError[64] = "";
     int sslCode = lastSslError(sslError, sizeof(sslError));
-    Serial.println("MQTT connection failed, rc=" + String(client.state()) + ", ssl=" + String(sslCode) + " " + String(sslError) + ", retrying in " + String(retryDelay / 1000) + "s");
+    Serial.printf("MQTT connection failed, rc=%d, ssl=%d %s, retrying in %lus\n", client.state(), sslCode, sslError,
+                  retryDelay / 1000);
   }
 }
 
 void Mqtt::finishConnect() {
   ownerPending = false;
   for (uint8_t i = 0; i < channelCount; i++) {
-    client.subscribe(topic("action", i).c_str(), 1);
+    client.subscribe(actionTopics[i].c_str(), 1);
   }
   Serial.println("MQTT ready");
   connectCallback(!connectedBefore);
@@ -117,13 +139,15 @@ void Mqtt::init(CallbackFunction function, ConnectFunction onConnect, RetireFunc
   username = Persistence::get(switching ? Persistence::PENDING_USER : Persistence::MQTT_USER);
   password = Persistence::get(switching ? Persistence::PENDING_PASSWORD : Persistence::MQTT_PASSWORD);
   switchStart = millis();
-  if (switching) Serial.println("trying new broker " + broker);
+  if (switching) Serial.printf("trying new broker %s\n", broker.c_str());
   home = "home/" + Persistence::get(Persistence::HOME_ID);
   channelIds = ids;
   channelCount = count;
   legacy = legacyIds;
   boardId = board;
   clientId = board;
+  buildTopics();
+  connectedTimer = millis();
 
   configTime(0, 0, "pool.ntp.org", "time.google.com");
 #ifdef ESP8266
@@ -147,7 +171,7 @@ void Mqtt::init(CallbackFunction function, ConnectFunction onConnect, RetireFunc
 
 bool Mqtt::connect() {
   Serial.println("Connecting MQTT");
-  if (!client.connect(clientId.c_str(), username.c_str(), password.c_str(), topic("state", 0).c_str(), 1, true, "{\"status\":\"offline\"}")) return false;
+  if (!client.connect(clientId.c_str(), username.c_str(), password.c_str(), stateTopics[0].c_str(), 1, true, "{\"status\":\"offline\"}")) return false;
 #ifndef ESP8266
   secureClient.setNoDelay(true);
 #endif
@@ -215,44 +239,42 @@ void Mqtt::poll() {
   if (switching && !isConnected() && millis() - switchStart >= switchTime) dropNewBroker();
   handleConnection();
   if (!isConnected()) return;
+  connectedTimer = millis();
   client.loop();
   if (ownerPending && !retired && millis() - ownerTimer >= ownerWait) finishConnect();
 }
 
-void Mqtt::handleMessage(const String& topic, JsonDocument& doc) {
-  String ownerPrefix = home + "/owner/";
-  if (topic.startsWith(ownerPrefix)) {
-    String owner = doc["board"] | "";
-    if (owner.isEmpty() || owner == boardId || retired) return;
-    Serial.println("owned by board " + owner + ", retiring");
+void Mqtt::handleMessage(const char* topic, JsonDocument& doc) {
+  if (channelOf(ownerTopics, topic) >= 0) {
+    const char* owner = doc["board"] | "";
+    if (owner[0] == '\0' || boardId == owner || retired) return;
+    Serial.printf("owned by board %s, retiring\n", owner);
+    String newOwner = owner;
     retired = true;
     ownerPending = false;
     client.disconnect();
-    retireCallback(owner);
+    retireCallback(newOwner);
     return;
   }
-  String actionPrefix = home + "/action/";
-  if (retired || !topic.startsWith(actionPrefix)) return;
-  String id = topic.substring(actionPrefix.length());
-  int16_t index = -1;
-  for (uint8_t i = 0; i < channelCount; i++) {
-    if (channelIds[i] == id) index = i;
-  }
-  if (index < 0) return;
+  int16_t index = channelOf(actionTopics, topic);
+  if (retired || index < 0) return;
   mqttCallback(doc, legacy ? (doc["index"] | 0) : index);
-  String reply;
-  serializeJson(doc, reply);
-  send(home + "/reaction/" + id, reply);
+  send(reactionTopics[index].c_str(), doc);
 }
 
 bool Mqtt::sendState(const JsonDocument& doc, uint8_t channel) {
-  String state;
-  serializeJson(doc, state);
-  return send(topic("state", channel), state, true);
+  return send(stateTopics[legacy || channel >= channelCount ? 0 : channel].c_str(), doc, true);
 }
 
-bool Mqtt::send(const String& topic, const String& payload, bool retained) {
+bool Mqtt::send(const char* topic, const JsonDocument& doc, bool retained) {
   if (retired || !isConnected()) return false;
-  Serial.println("sending " + payload);
-  return client.publish(topic.c_str(), payload.c_str(), retained);
+  if (measureJson(doc) >= maxPayload) return false;
+  char payload[maxPayload];
+  size_t length = serializeJson(doc, payload, sizeof(payload));
+  Serial.printf("sending %s\n", payload);
+  return client.publish(topic, reinterpret_cast<const uint8_t*>(payload), length, retained);
+}
+
+unsigned long Mqtt::offlineTime() {
+  return isConnected() ? 0 : millis() - connectedTimer;
 }
