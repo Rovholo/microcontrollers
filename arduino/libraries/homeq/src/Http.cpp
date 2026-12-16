@@ -1,4 +1,5 @@
 #include "Http.h"
+#include "SetupCipher.h"
 #ifdef ESP8266
 #include <bearssl/bearssl_hmac.h>
 #else
@@ -23,9 +24,6 @@ const unsigned long nonceTime = 10 * 1000;
 String nonces[nonceCount];
 unsigned long nonceTimers[nonceCount];
 uint8_t nonceIndex = 0;
-const unsigned long secretWindow = 10 * 60 * 1000;
-bool secretWindowClosed = false;
-unsigned long secretWindowStart = 0;
 bool serverStarted = false;
 const unsigned long restartDelay = 1000;
 bool restartPending = false;
@@ -99,14 +97,11 @@ bool isSecret(const String& secret) {
 bool isAuthorized(const String& body) {
   if (!server.hasHeader("Authorization")) return false;
   String auth = server.header("Authorization");
-  if (signedOnly) {
-    int split = auth.indexOf(':');
-    if (!auth.startsWith("HMAC ") || split < 0) return false;
-    String nonce = auth.substring(5, split);
-    String secret = Persistence::get(Persistence::SECRET);
-    return isSecret(secret) && useNonce(nonce) && sameText(sign(secret, nonce + body), auth.substring(split + 1));
-  }
-  return auth.startsWith("Basic ") && auth.substring(6) == Persistence::getToken();
+  int split = auth.indexOf(':');
+  if (!auth.startsWith("HMAC ") || split < 0) return false;
+  String nonce = auth.substring(5, split);
+  String secret = Persistence::get(Persistence::SECRET);
+  return isSecret(secret) && useNonce(nonce) && sameText(sign(secret, nonce + body), auth.substring(split + 1));
 }
 
 String newNonce() {
@@ -137,33 +132,6 @@ void handleAbout() {
     return;
   }
   server.send(200, JSON_CONTENT_TYPE, about);
-}
-
-void handleSecret() {
-  if (!signedOnly) {
-    server.send(404, JSON_CONTENT_TYPE, FAILURE_JSON);
-    return;
-  }
-  if (!server.hasHeader("Authorization") || server.header("Authorization") != "Basic " + Persistence::getToken()) {
-    server.send(401, JSON_CONTENT_TYPE, FAILURE_JSON);
-    return;
-  }
-  if (isSecret(Persistence::get(Persistence::SECRET))) {
-    server.send(409, JSON_CONTENT_TYPE, FAILURE_JSON);
-    return;
-  }
-  if (secretWindowClosed) {
-    server.send(403, JSON_CONTENT_TYPE, FAILURE_JSON);
-    return;
-  }
-  StaticJsonDocument<256> doc;
-  String secret = deserializeJson(doc, server.arg("plain")) ? "" : doc["secret"] | "";
-  if (!isSecret(secret)) {
-    server.send(400, JSON_CONTENT_TYPE, FAILURE_JSON);
-    return;
-  }
-  Persistence::persist(Persistence::SECRET, secret);
-  server.send(200, JSON_CONTENT_TYPE, "{\"success\":true}");
 }
 
 void handleRekey() {
@@ -215,6 +183,10 @@ void handleRequest() {
     return;
   }
   String body = server.arg("plain");
+  if (!signedOnly) {
+    server.send(200, JSON_CONTENT_TYPE, SetupCipher::handle(body, callback));
+    return;
+  }
   if (!isAuthorized(body)) {
     server.send(401, JSON_CONTENT_TYPE, FAILURE_JSON);
     return;
@@ -226,7 +198,7 @@ void handleRequest() {
     return;
   }
   callback(doc);
-  if (signedOnly) doc["nonce"] = newNonce();
+  doc["nonce"] = newNonce();
   String resp;
   serializeJson(doc, resp);
   server.send(200, JSON_CONTENT_TYPE, resp);
@@ -236,12 +208,9 @@ void handleRequest() {
 void Http::init(CallbackFunction function, bool requireSignature) {
   callback = function;
   signedOnly = requireSignature;
-  secretWindowStart = millis();
-  secretWindowClosed = false;
   if (!serverStarted) {
     server.on("/nonce", HTTP_GET, handleNonce);
     server.on("/about", HTTP_GET, handleAbout);
-    server.on("/secret", HTTP_POST, handleSecret);
     server.on("/rekey", HTTP_POST, handleRekey);
     server.on("/broker", HTTP_POST, handleBroker);
     server.on("/", handleRequest);
@@ -266,7 +235,6 @@ void Http::stopMdns() {
 }
 
 void Http::poll() {
-  if (!secretWindowClosed && millis() - secretWindowStart > secretWindow) secretWindowClosed = true;
   server.handleClient();
 #ifdef ESP8266
   if (mdnsStarted) MDNS.update();

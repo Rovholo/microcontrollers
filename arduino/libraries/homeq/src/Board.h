@@ -20,6 +20,8 @@ struct Board {
   uint8_t inputMode;
   uint8_t inputActive;
   DeviceType defaultType;
+  uint8_t temperaturePin;
+  uint8_t maxTemperature;
 };
 
 #endif

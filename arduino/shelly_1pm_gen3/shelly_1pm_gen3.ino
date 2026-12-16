@@ -14,6 +14,8 @@ const Board board = {
   .inputMode = INPUT,
   .inputActive = HIGH,
   .defaultType = DeviceType::LIGHT,
+  .temperaturePin = 3,
+  .maxTemperature = 75,
 };
 
 void setup() {

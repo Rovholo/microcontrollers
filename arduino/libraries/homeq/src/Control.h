@@ -16,7 +16,8 @@ private:
   inline static const Board* board = nullptr;
   inline static Ticker ticker;
   inline static Ticker* relayTickers = nullptr;
-  inline static bool* relayStates = nullptr;
+  inline static volatile bool* relayStates = nullptr;
+  inline static volatile bool blocked = false;
   inline static bool buttonRaw = false;
   inline static bool buttonDown = false;
   inline static bool buttonArmed = false;
@@ -33,6 +34,8 @@ public:
   static bool isRelayOn(const uint8_t& i);
   static bool relayPulse(const uint8_t& i);
   static uint8_t channelCount();
+  static void blockRelays(bool block);
+  static bool relaysBlocked();
   static bool isInputActive(const uint8_t& i);
   static void restart();
   static ButtonEvent checkButton();

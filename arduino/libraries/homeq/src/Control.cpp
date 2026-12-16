@@ -4,13 +4,16 @@ namespace {
 const uint32_t pulseTime = 500;
 const unsigned long debounceTime = 50;
 const unsigned long holdTime = 5000;
+#ifndef ESP8266
+portMUX_TYPE relayMux = portMUX_INITIALIZER_UNLOCKED;
+#endif
 }
 
 void Control::init(const Board& b) {
   Serial.println("control init");
   board = &b;
   relayTickers = new Ticker[board->channels];
-  relayStates = new bool[board->channels];
+  relayStates = new volatile bool[board->channels];
   pinMode(board->led, OUTPUT);
   if (board->button >= 0) {
     pinMode(board->button, board->buttonMode);
@@ -41,8 +44,24 @@ void Control::ledBlink() {
 }
 
 void Control::relaySet(const uint8_t& i, bool on) {
-  digitalWrite(board->relays[i], on ? HIGH : LOW);
-  relayStates[i] = on;
+#ifndef ESP8266
+  portENTER_CRITICAL(&relayMux);
+#endif
+  if (!on || !blocked) {
+    digitalWrite(board->relays[i], on ? HIGH : LOW);
+    relayStates[i] = on;
+  }
+#ifndef ESP8266
+  portEXIT_CRITICAL(&relayMux);
+#endif
+}
+
+void Control::blockRelays(bool block) {
+  blocked = block;
+}
+
+bool Control::relaysBlocked() {
+  return blocked;
 }
 
 bool Control::isRelayOn(const uint8_t& i) {
@@ -50,7 +69,7 @@ bool Control::isRelayOn(const uint8_t& i) {
 }
 
 bool Control::relayPulse(const uint8_t& i) {
-  if (relayTickers[i].active()) return false;
+  if (blocked || relayTickers[i].active()) return false;
   relaySet(i, true);
   uint8_t relay = i;
   relayTickers[i].once_ms(pulseTime, [relay]() { relaySet(relay, false); });

@@ -5,7 +5,10 @@
 #include "Http.h"
 #include "Lan.h"
 #include "BleSetup.h"
+#include "SetupCipher.h"
+#include "Thermal.h"
 #include <ArduinoJson.h>
+#include <Ticker.h>
 #include <time.h>
 
 namespace {
@@ -21,13 +24,15 @@ const String idx = "index";
 const String garageDoorType = "garage_door";
 const String lightType = "light";
 const String sensorType = "sensor";
-const unsigned long offlineTime = 10UL * 60 * 1000;
+const unsigned long offlineRestartTime = 24UL * 60 * 60 * 1000;
 const unsigned long blinkTime = 5000;
 const unsigned long retiredBlinkTime = 600;
 const unsigned long inputStableTime = 2000;
 const unsigned long inputSampleTime = 20;
 const uint16_t inputStableSamples = inputStableTime / inputSampleTime;
 const unsigned long switchStableTime = 50;
+const uint32_t switchSampleTime = 10;
+const uint8_t switchStableSamples = switchStableTime / switchSampleTime;
 const unsigned long handoverTime = 5000;
 const uint8_t recentIdCount = 8;
 const unsigned long repeatTime = 10 * 1000;
@@ -40,6 +45,8 @@ const String mqttKey = "mqtt";
 const String timeKey = "ts";
 const String remoteCause = "remote";
 const String inputCause = "input";
+const String overheatCause = "overheat";
+const String overheatedKey = "overheated";
 
 const Board* board = nullptr;
 String boardId;
@@ -48,7 +55,6 @@ DeviceType* channelTypes = nullptr;
 uint8_t channelCount = 0;
 bool legacyIds = false;
 bool retired = false;
-unsigned long offlineTimer = 0;
 unsigned long blinkTimer = 0;
 String* prevStatuses;
 String* stableStatuses;
@@ -57,9 +63,11 @@ unsigned long sampleTimer = 0;
 String* causes;
 unsigned long* remoteTimers;
 time_t* changeTimes;
-bool* switchStates;
-bool* switchReadings;
-unsigned long* switchTimers;
+volatile bool* switchStates;
+volatile uint8_t* switchCounts;
+volatile bool* switchFlips;
+Ticker switchTicker;
+String savedLights;
 String recentIds[recentIdCount];
 unsigned long recentIdTimers[recentIdCount];
 uint8_t recentIdIndex = 0;
@@ -221,19 +229,25 @@ bool isRepeat(const String& id) {
   return false;
 }
 
-void setLight(const uint8_t& i, bool lightOn) {
-  Control::relaySet(i, lightOn);
+void saveLights() {
   String states;
   for (uint8_t c = 0; c < channelCount; c++) {
     states += channelTypes[c] == DeviceType::LIGHT && Control::isRelayOn(c) ? '1' : '0';
   }
-  if (states != Persistence::get(Persistence::LIGHTS)) Persistence::persist(Persistence::LIGHTS, states);
+  if (states == savedLights) return;
+  Persistence::saveLights(states);
+  savedLights = states;
+}
+
+void setLight(const uint8_t& i, bool lightOn) {
+  Control::relaySet(i, lightOn);
+  saveLights();
 }
 
 void restoreLights() {
-  String states = Persistence::get(Persistence::LIGHTS);
-  for (uint8_t i = 0; i < channelCount && i < states.length(); i++) {
-    if (channelTypes[i] == DeviceType::LIGHT && states[i] == '1') Control::relaySet(i, true);
+  savedLights = Persistence::getLights();
+  for (uint8_t i = 0; i < channelCount && i < savedLights.length(); i++) {
+    if (channelTypes[i] == DeviceType::LIGHT && savedLights[i] == '1') Control::relaySet(i, true);
   }
 }
 
@@ -246,7 +260,9 @@ void runRequest(JsonDocument& doc, int16_t i) {
   bool success = !retired && i >= 0 && i < channelCount;
   if (success) {
     DeviceType type = channelTypes[i];
-    if (requested == status) {
+    if (Control::relaysBlocked() && (requested == operate || requested == on)) {
+      success = false;
+    } else if (requested == status) {
     } else if (type == DeviceType::GARAGE_DOOR && requested == operate) {
       if (!isRepeat(msgId) && Control::relayPulse(i)) markRemote(i);
     } else if (type == DeviceType::LIGHT && (requested == on || requested == off)) {
@@ -259,6 +275,7 @@ void runRequest(JsonDocument& doc, int16_t i) {
   doc.clear();
   if (!msgId.isEmpty()) doc["id"] = msgId;
   doc["success"] = success;
+  if (Control::relaysBlocked()) doc[overheatedKey] = true;
   if (success) doc[status] = confirmedStatus(i);
   if (success && requested == status) {
     doc[brokerKey] = Mqtt::brokerName();
@@ -283,19 +300,50 @@ void handleHttpRequest(JsonDocument& doc) {
   runRequest(doc, channel);
 }
 
-void handleSwitches() {
+void sampleSwitches() {
+  if (retired) return;
   for (uint8_t i = 0; i < channelCount; i++) {
     if (channelTypes[i] != DeviceType::LIGHT) continue;
-    bool reading = Control::isInputActive(i);
-    if (reading != switchReadings[i]) {
-      switchReadings[i] = reading;
-      switchTimers[i] = millis();
-    } else if (reading != switchStates[i] && millis() - switchTimers[i] >= switchStableTime) {
-      switchStates[i] = reading;
-      causes[i] = inputCause;
-      setLight(i, !Control::isRelayOn(i));
+    if (Control::isInputActive(i) == switchStates[i]) {
+      switchCounts[i] = 0;
+      continue;
     }
+    switchCounts[i] = switchCounts[i] + 1;
+    if (switchCounts[i] < switchStableSamples) continue;
+    switchStates[i] = !switchStates[i];
+    switchCounts[i] = 0;
+    Control::relaySet(i, !Control::isRelayOn(i));
+    switchFlips[i] = true;
   }
+}
+
+void handleSwitches() {
+  bool flipped = false;
+  for (uint8_t i = 0; i < channelCount; i++) {
+    if (!switchFlips[i]) continue;
+    switchFlips[i] = false;
+    causes[i] = inputCause;
+    flipped = true;
+  }
+  if (flipped) saveLights();
+}
+
+void handleTemperature() {
+  Thermal::poll();
+  bool hot = Thermal::isOverheated();
+  if (hot == Control::relaysBlocked()) return;
+  Control::blockRelays(hot);
+  if (!hot) {
+    Serial.println("board cooled to " + String(Thermal::temperature(), 1) + " C, relays allowed again");
+    return;
+  }
+  Serial.println("board overheated at " + String(Thermal::temperature(), 1) + " C, switching relays off");
+  for (uint8_t i = 0; i < channelCount; i++) {
+    if (!Control::isRelayOn(i)) continue;
+    causes[i] = overheatCause;
+    Control::relaySet(i, false);
+  }
+  saveLights();
 }
 
 void sampleInputs() {
@@ -359,9 +407,8 @@ void handleRecovery() {
     Control::ledBlink();
   }
   if (retired) return;
-  if (WiFi.status() == WL_CONNECTED) {
-    offlineTimer = millis();
-  } else if (millis() - offlineTimer >= offlineTime) {
+  Lan::poll();
+  if (Lan::offlineTime() >= offlineRestartTime) {
     Serial.println("WiFi lost for too long");
     Control::restart();
   }
@@ -385,7 +432,8 @@ void onRetire(const String& owner) {
   for (uint8_t i = 0; i < Control::channelCount(); i++) {
     Control::relaySet(i, false);
   }
-  Persistence::persist(Persistence::LIGHTS, "");
+  Persistence::saveLights("");
+  savedLights = "";
   Http::stopMdns();
   Serial.println("retired: board " + owner + " now runs this device. Hold reset for 5 seconds to set it up again");
 }
@@ -402,9 +450,11 @@ String hotspotName() {
 }
 
 void provision() {
-  StaticJsonDocument<128> about;
+  SetupCipher::begin();
+  StaticJsonDocument<256> about;
   about["channels"] = board->channels;
   about["board"] = boardId;
+  about["key"] = SetupCipher::publicKey();
   String aboutJson;
   serializeJson(about, aboutJson);
   Http::setAbout(aboutJson);
@@ -424,6 +474,7 @@ void provision() {
     delay(1);
   }
   BleSetup::end();
+  SetupCipher::end();
   Lan::disconnectHotspot();
 }
 }
@@ -435,6 +486,8 @@ void Homeq::begin(const Board& b) {
   Serial.println("init start");
   Persistence::init();
   Control::init(b);
+  Thermal::init(b);
+  Control::blockRelays(Thermal::isOverheated());
   boardId = readBoardId();
   Serial.println("board " + boardId);
 
@@ -459,9 +512,9 @@ void Homeq::begin(const Board& b) {
   causes = new String[channelCount];
   remoteTimers = new unsigned long[channelCount];
   changeTimes = new time_t[channelCount];
-  switchStates = new bool[channelCount];
-  switchReadings = new bool[channelCount];
-  switchTimers = new unsigned long[channelCount];
+  switchStates = new volatile bool[channelCount];
+  switchCounts = new volatile uint8_t[channelCount];
+  switchFlips = new volatile bool[channelCount];
   for (uint8_t i = 0; i < channelCount; i++) {
     prevStatuses[i] = readStatus(i);
     stableStatuses[i] = prevStatuses[i];
@@ -470,11 +523,11 @@ void Homeq::begin(const Board& b) {
     remoteTimers[i] = 0;
     changeTimes[i] = 0;
     switchStates[i] = Control::isInputActive(i);
-    switchReadings[i] = switchStates[i];
-    switchTimers[i] = millis();
+    switchCounts[i] = 0;
+    switchFlips[i] = false;
   }
-  offlineTimer = millis();
   blinkTimer = millis();
+  switchTicker.attach_ms(switchSampleTime, sampleSwitches);
   Mqtt::init(handleMqttRequest, onMqttConnect, onRetire, channelIds, legacyIds ? 1 : channelCount, legacyIds, boardId);
   Serial.println("init done");
 }
@@ -483,6 +536,7 @@ void Homeq::loop() {
   Http::poll();
   if (Http::restartRequested()) Control::restart();
   if (!retired) {
+    handleTemperature();
     Mqtt::poll();
     handleSwitches();
     handleStatusChanges();

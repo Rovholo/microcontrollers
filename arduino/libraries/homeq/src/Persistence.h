@@ -4,21 +4,23 @@
 #include <Arduino.h>
 #include <LittleFS.h>
 #include <ArduinoJson.h>
-#include <base64.h>
 
 class Persistence {
 private:
 #ifdef ESP8266
   inline static const String psFileName = "Persistence.json";
+  inline static const String lightsFileName = "Lights.txt";
 #else
   inline static const String psFileName = "/Persistence.json";
+  inline static const String lightsFileName = "/Lights.txt";
 #endif
+  inline static const String tempSuffix = ".tmp";
   static const uint8_t mountAttempts = 3;
   static const uint32_t retryDelay = 1000;
   static const uint32_t restartDelay = 5000;
   inline static DynamicJsonDocument settings{1536};
-  inline static String token;
   static bool mount(bool format);
+  static bool load(const String& name);
   static String read();
   static void write(const String& text);
 public:
@@ -47,7 +49,8 @@ public:
   static void set(const String& key, const String& value);
   static void save();
   static void persist(const String& key, const String& value);
-  static String getToken();
+  static String getLights();
+  static void saveLights(const String& states);
 };
 
 #endif

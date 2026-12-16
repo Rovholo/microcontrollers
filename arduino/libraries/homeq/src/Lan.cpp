@@ -1,7 +1,14 @@
 #include "Lan.h"
 
+namespace {
+const unsigned long firstRetryTime = 60UL * 1000;
+const unsigned long retryTime = 5UL * 60 * 1000;
+}
+
 bool Lan::connectWifi(const String& ssid, const String& password) {
   Serial.println("Wifi Connecting");
+  Lan::ssid = ssid;
+  Lan::password = password;
 #ifdef ESP8266
   WiFi.setSleepMode(WIFI_NONE_SLEEP);
 #else
@@ -22,6 +29,37 @@ bool Lan::connectWifi(const String& ssid, const String& password) {
   }
   Serial.println("\nWiFi connected");
   return true;
+}
+
+void Lan::poll() {
+  if (WiFi.status() == WL_CONNECTED) {
+    if (offline) Serial.println("WiFi back after " + String(offlineTime() / 1000) + "s and " + String(attempts) + " retries");
+    offline = false;
+    return;
+  }
+  if (!offline) {
+    offline = true;
+    offlineSince = millis();
+    attemptTimer = millis();
+    attempts = 0;
+    Serial.println("WiFi lost");
+    return;
+  }
+  if (millis() - attemptTimer < (attempts == 0 ? firstRetryTime : retryTime)) return;
+  attemptTimer = millis();
+  attempts++;
+  if (attempts == 1) {
+    Serial.println("WiFi still down, reconnecting");
+    WiFi.reconnect();
+    return;
+  }
+  Serial.println("WiFi still down, rejoining " + ssid + " (retry " + String(attempts) + ")");
+  WiFi.disconnect(false, false);
+  WiFi.begin(ssid, password);
+}
+
+unsigned long Lan::offlineTime() {
+  return offline ? millis() - offlineSince : 0;
 }
 
 uint8_t Lan::scanChannel() {

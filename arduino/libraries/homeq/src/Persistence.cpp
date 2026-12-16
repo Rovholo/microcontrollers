@@ -24,10 +24,21 @@ void Persistence::init() {
     }
     delay(retryDelay);
   }
-  if (deserializeJson(settings, read())) {
+  if (!load(psFileName) && !load(psFileName + tempSuffix)) {
+    Serial.println("No readable settings, starting fresh");
     clearJson();
   }
   Serial.println("Persistence init");
+}
+
+bool Persistence::load(const String& name) {
+  if (!LittleFS.exists(name)) return false;
+  if (deserializeJson(settings, read(name)) || !settings.is<JsonObject>()) {
+    Serial.println("Unreadable settings in " + name);
+    settings.clear();
+    return false;
+  }
+  return true;
 }
 
 String Persistence::read(const String& name) {
@@ -42,13 +53,17 @@ String Persistence::read(const String& name) {
 }
 
 void Persistence::write(const String& name, const String& text) {
-  File file = LittleFS.open(name, "w");
+  String temp = name + tempSuffix;
+  File file = LittleFS.open(temp, "w");
   if (!file) {
-    Serial.println("Failed to open file for writing: " + name);
+    Serial.println("Failed to open file for writing: " + temp);
     return;
   }
-  file.println(text);
+  size_t written = file.println(text);
   file.close();
+  if (written < text.length() || !LittleFS.rename(temp, name)) {
+    Serial.println("Failed to write file: " + name);
+  }
 }
 
 String Persistence::read() {
@@ -61,8 +76,8 @@ void Persistence::write(const String& text) {
 
 void Persistence::clearJson() {
   settings.clear();
-  token = "";
   write("{}");
+  LittleFS.remove(lightsFileName);
 }
 
 String Persistence::get(const String& key) {
@@ -79,7 +94,6 @@ bool Persistence::has(const String& key) {
 
 void Persistence::set(const String& key, const String& value) {
   settings[key] = value;
-  if (key == ID || key == HOME_ID) token = "";
 }
 
 void Persistence::save() {
@@ -94,7 +108,13 @@ void Persistence::persist(const String& key, const String& value) {
   save();
 }
 
-String Persistence::getToken() {
-  if (token.isEmpty()) token = base64::encode(get(HOME_ID) + "/" + get(ID) + "/user:keylock");
-  return token;
+String Persistence::getLights() {
+  if (!LittleFS.exists(lightsFileName)) return has(LIGHTS) ? get(LIGHTS) : "";
+  String states = read(lightsFileName);
+  states.trim();
+  return states;
+}
+
+void Persistence::saveLights(const String& states) {
+  write(lightsFileName, states);
 }
