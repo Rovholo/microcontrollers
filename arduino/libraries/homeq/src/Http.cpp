@@ -15,6 +15,7 @@ WebServer server(80);
 #endif
 
 Http::CallbackFunction callback;
+Http::SettingFunction switchModeCallback = nullptr;
 bool signedOnly = false;
 
 const String JSON_CONTENT_TYPE = "application/json";
@@ -219,6 +220,20 @@ void handleHomeAssistant() {
   server.send(200, JSON_CONTENT_TYPE, successWithNonce());
 }
 
+void handleSwitchMode() {
+  String body = server.arg("plain");
+  if (!signedOnly || !isAuthorized(body)) {
+    server.send(401, JSON_CONTENT_TYPE, FAILURE_JSON);
+    return;
+  }
+  StaticJsonDocument<256> doc;
+  if (deserializeJson(doc, body) || switchModeCallback == nullptr || !switchModeCallback(doc)) {
+    server.send(400, JSON_CONTENT_TYPE, FAILURE_JSON);
+    return;
+  }
+  server.send(200, JSON_CONTENT_TYPE, successWithNonce());
+}
+
 void handleRequest() {
   if (server.method() != HTTP_POST) {
     server.send(405, JSON_CONTENT_TYPE, FAILURE_JSON);
@@ -256,6 +271,7 @@ void Http::init(CallbackFunction function, bool requireSignature) {
     server.on("/rekey", HTTP_POST, handleRekey);
     server.on("/broker", HTTP_POST, handleBroker);
     server.on("/homeassistant", HTTP_POST, handleHomeAssistant);
+    server.on("/switchmode", HTTP_POST, handleSwitchMode);
     server.on("/", handleRequest);
     server.begin();
     serverStarted = true;
@@ -265,6 +281,10 @@ void Http::init(CallbackFunction function, bool requireSignature) {
 
 void Http::setAbout(const String& json) {
   about = json;
+}
+
+void Http::onSwitchMode(SettingFunction function) {
+  switchModeCallback = function;
 }
 
 bool Http::takeHomeAssistantChange() {

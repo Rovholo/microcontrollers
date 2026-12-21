@@ -39,6 +39,7 @@ public:
   inline static const String TYPE = "type";
   inline static const String CHANNELS = "channels";
   inline static const String LIGHTS = "lights";
+  inline static const String SWITCH_MODES = "switchModes";
   inline static const String HA_BROKER = "haBroker";
   inline static const String HA_PORT = "haPort";
   inline static const String HA_USER = "haUser";

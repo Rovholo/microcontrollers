@@ -50,6 +50,11 @@ const String overheatCause = "overheat";
 const String overheatedKey = "overheated";
 const String homeAssistantKey = "homeAssistant";
 const String homeAssistantEnabledKey = "homeAssistantEnabled";
+const String switchModeKey = "switchMode";
+const String toggleMode = "toggle";
+const String followMode = "follow";
+const char toggleCode = 'T';
+const char followCode = 'F';
 const unsigned long garageCommandGuard = 15 * 1000;
 const unsigned long memoryLogTime = 10UL * 60 * 1000;
 const unsigned long mqttStuckTime = 10UL * 60 * 1000;
@@ -80,6 +85,7 @@ time_t* changeTimes;
 volatile bool* switchStates;
 volatile uint8_t* switchCounts;
 volatile bool* switchFlips;
+volatile bool* followModes;
 Ticker switchTicker;
 String savedLights;
 String recentIds[recentIdCount];
@@ -265,6 +271,27 @@ void restoreLights() {
   }
 }
 
+void loadSwitchModes() {
+  String stored = Persistence::get(Persistence::SWITCH_MODES);
+  followModes = new volatile bool[channelCount];
+  for (uint8_t i = 0; i < channelCount; i++) {
+    followModes[i] = stored != "null" && i < stored.length() && stored[i] == followCode;
+  }
+}
+
+bool setSwitchMode(const uint8_t& i, const String& mode) {
+  if (mode != toggleMode && mode != followMode) return false;
+  bool follow = mode == followMode;
+  if (followModes[i] == follow) return true;
+  followModes[i] = follow;
+  String codes;
+  for (uint8_t c = 0; c < channelCount; c++) {
+    codes += followModes[c] ? followCode : toggleCode;
+  }
+  Persistence::persist(Persistence::SWITCH_MODES, codes);
+  return true;
+}
+
 void runRequest(JsonDocument& doc, int16_t i) {
   Serial.printf("request for channel %d: ", i);
   serializeJson(doc, Serial);
@@ -316,7 +343,7 @@ void handleMqttRequest(JsonDocument& doc, uint8_t i) {
   runRequest(doc, i);
 }
 
-void handleHttpRequest(JsonDocument& doc) {
+int16_t requestedChannel(JsonDocument& doc) {
   int16_t channel = -1;
   if (legacyIds) {
     channel = doc[idx] | 0;
@@ -326,7 +353,17 @@ void handleHttpRequest(JsonDocument& doc) {
       if (channelIds[i] == device) channel = i;
     }
   }
-  runRequest(doc, channel);
+  return channel;
+}
+
+void handleHttpRequest(JsonDocument& doc) {
+  runRequest(doc, requestedChannel(doc));
+}
+
+bool handleSwitchMode(JsonDocument& doc) {
+  int16_t i = requestedChannel(doc);
+  if (retired || i < 0 || i >= channelCount || channelTypes[i] != DeviceType::LIGHT) return false;
+  return setSwitchMode(i, doc[switchModeKey] | "");
 }
 
 void sampleSwitches() {
@@ -341,7 +378,7 @@ void sampleSwitches() {
     if (switchCounts[i] < switchStableSamples) continue;
     switchStates[i] = !switchStates[i];
     switchCounts[i] = 0;
-    Control::relaySet(i, !Control::isRelayOn(i));
+    Control::relaySet(i, followModes[i] ? switchStates[i] : !Control::isRelayOn(i));
     switchFlips[i] = true;
   }
 }
@@ -570,6 +607,7 @@ void Homeq::begin(const Board& b) {
     Serial.printf("channel %d: %s %s\n", i, channelIds[i].c_str(), typeName(channelTypes[i]).c_str());
   }
   Http::init(handleHttpRequest, true);
+  Http::onSwitchMode(handleSwitchMode);
 
   prevStatuses = new String[channelCount];
   stableStatuses = new String[channelCount];
@@ -580,6 +618,7 @@ void Homeq::begin(const Board& b) {
   switchStates = new volatile bool[channelCount];
   switchCounts = new volatile uint8_t[channelCount];
   switchFlips = new volatile bool[channelCount];
+  loadSwitchModes();
   for (uint8_t i = 0; i < channelCount; i++) {
     prevStatuses[i] = readStatus(i);
     stableStatuses[i] = prevStatuses[i];

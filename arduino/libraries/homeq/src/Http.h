@@ -17,12 +17,14 @@
 class Http {
 public:
   typedef void (*CallbackFunction)(JsonDocument& doc);
+  typedef bool (*SettingFunction)(JsonDocument& doc);
   static void init(CallbackFunction function, bool requireSignature);
   static void poll();
   static void setAbout(const String& json);
   static void stopMdns();
   static bool restartRequested();
   static bool takeHomeAssistantChange();
+  static void onSwitchMode(SettingFunction function);
 };
 
 #endif
