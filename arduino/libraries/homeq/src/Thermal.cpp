@@ -6,9 +6,9 @@ const unsigned long readInterval = 1000;
 const uint8_t sampleCount = 8;
 const float supplyMillivolts = 3300;
 const float faultMillivolts = 50;
-const float seriesOhms = 10000;
+const uint32_t defaultSeriesOhms = 10000;
 const float ntcOhms = 10000;
-const float ntcBeta = 3350;
+const float defaultBeta = 3350;
 const float ntcKelvin = 298.15;
 const float kelvinOffset = 273.15;
 const float coolingMargin = 15;
@@ -38,8 +38,10 @@ float Thermal::readTemperature() {
   }
   float millivolts = (float)total / sampleCount;
   if (millivolts <= faultMillivolts || millivolts >= supplyMillivolts - faultMillivolts) return NAN;
+  float seriesOhms = board->temperatureSeriesOhms ? board->temperatureSeriesOhms : defaultSeriesOhms;
+  float beta = board->temperatureBeta > 0 ? board->temperatureBeta : defaultBeta;
   float ohms = seriesOhms * millivolts / (supplyMillivolts - millivolts);
-  return 1.0f / (1.0f / ntcKelvin + logf(ohms / ntcOhms) / ntcBeta) - kelvinOffset;
+  return 1.0f / (1.0f / ntcKelvin + logf(ohms / ntcOhms) / beta) - kelvinOffset;
 #endif
 }
 

@@ -78,6 +78,7 @@ void Persistence::clearJson() {
   settings.clear();
   write("{}");
   LittleFS.remove(lightsFileName);
+  if (LittleFS.exists(brightnessFileName)) LittleFS.remove(brightnessFileName);
 }
 
 String Persistence::get(const String& key) {
@@ -117,4 +118,14 @@ String Persistence::getLights() {
 
 void Persistence::saveLights(const String& states) {
   write(lightsFileName, states);
+}
+
+uint8_t Persistence::getBrightness(uint8_t fallback) {
+  if (!LittleFS.exists(brightnessFileName)) return fallback;
+  long percent = read(brightnessFileName).toInt();
+  return percent > 0 && percent <= 100 ? percent : fallback;
+}
+
+void Persistence::saveBrightness(uint8_t percent) {
+  write(brightnessFileName, String(percent));
 }

@@ -25,6 +25,9 @@ const String availabilityTopic = "/availability";
 const String stateTopic = "/state";
 const String setTopic = "/set";
 const String temperatureTopic = "/temperature";
+const String brightnessTopic = "/brightness";
+const uint8_t brightnessScale = 100;
+const uint8_t dimmerChannel = 0;
 const String overheatedTopic = "/overheated";
 const String online = "online";
 const String offline = "offline";
@@ -38,6 +41,7 @@ const String binarySensor = "binary_sensor";
 WiFiClient netClient;
 PubSubClient client(netClient);
 LocalMqtt::CommandFunction commandCallback;
+LocalMqtt::BrightnessFunction brightnessCallback = nullptr;
 String boardId;
 String base;
 String host;
@@ -56,6 +60,9 @@ String availabilityFull;
 String temperatureFull;
 String overheatedFull;
 String setFilter;
+String brightnessFull;
+String brightnessSetFull;
+uint8_t publishedBrightness = 0;
 unsigned long retryTimer = 0;
 unsigned long retryDelay = 0;
 unsigned long temperatureTimer = 0;
@@ -108,6 +115,11 @@ void publishChannelConfig(uint8_t i) {
       doc["cmd_t"] = channelTopic(i, setTopic);
       doc["pl_on"] = on;
       doc["pl_off"] = off;
+      if (brightnessCallback != nullptr) {
+        doc["bri_stat_t"] = channelTopic(i, brightnessTopic);
+        doc["bri_cmd_t"] = channelTopic(i, brightnessTopic + setTopic);
+        doc["bri_scl"] = brightnessScale;
+      }
       break;
     case DeviceType::SENSOR:
       doc["pl_on"] = openState;
@@ -147,6 +159,15 @@ void publishTemperatureConfig() {
 }
 
 void receive(char* topic, byte* payload, unsigned int length) {
+  if (brightnessCallback != nullptr && brightnessSetFull == topic) {
+    if (length > maxCommand) return;
+    char value[maxCommand + 1];
+    memcpy(value, payload, length);
+    value[length] = '\0';
+    long percent = String(value).toInt();
+    if (percent > 0 && percent <= brightnessScale) brightnessCallback(percent);
+    return;
+  }
   int16_t channel = -1;
   for (uint8_t i = 0; i < channelCount; i++) {
     if (strcmp(setTopics[i].c_str(), topic) == 0) channel = i;
@@ -167,6 +188,8 @@ bool connect() {
   if (!client.connect(clientId.c_str(), name, secret, availability.c_str(), 1, true, offline.c_str())) return false;
   client.publish(availability.c_str(), online.c_str(), true);
   client.subscribe(setFilter.c_str(), 1);
+  if (brightnessCallback != nullptr) client.subscribe(brightnessSetFull.c_str(), 1);
+  publishedBrightness = 0;
   for (uint8_t i = 0; i < channelCount; i++) {
     publishChannelConfig(i);
     published[i] = "";
@@ -201,6 +224,8 @@ void LocalMqtt::init(CommandFunction onCommand, const String& board, const Devic
   availabilityFull = base + availabilityTopic;
   temperatureFull = base + temperatureTopic;
   overheatedFull = base + overheatedTopic;
+  brightnessFull = base + "/" + String(dimmerChannel) + brightnessTopic;
+  brightnessSetFull = brightnessFull + setTopic;
   setFilter = base + "/+" + setTopic;
   client.setBufferSize(bufferSize);
   client.setKeepAlive(keepAliveSeconds);
@@ -246,6 +271,15 @@ void LocalMqtt::poll() {
   }
   retryDelay = retryDelay == 0 ? minRetryDelay : min(retryDelay * 2, maxRetryDelay);
   Serial.printf("Home Assistant MQTT failed, rc=%d, retrying in %lus\n", client.state(), retryDelay / 1000);
+}
+
+void LocalMqtt::onBrightness(BrightnessFunction function) {
+  brightnessCallback = function;
+}
+
+void LocalMqtt::syncBrightness(uint8_t percent) {
+  if (brightnessCallback == nullptr || !client.connected() || publishedBrightness == percent) return;
+  if (client.publish(brightnessFull.c_str(), String(percent).c_str(), true)) publishedBrightness = percent;
 }
 
 void LocalMqtt::syncState(uint8_t channel, const String& state) {

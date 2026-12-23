@@ -49,9 +49,15 @@ private:
   static void keepNewBroker();
   static void dropNewBroker();
 public:
+#ifdef ESP8266
+  static const size_t requestSize = 512;
+#else
+  static const size_t requestSize = 768;
+#endif
   typedef void (*CallbackFunction)(JsonDocument& doc, uint8_t channel);
   typedef void (*ConnectFunction)(bool firstConnect);
   typedef void (*RetireFunction)(const String& owner);
+  typedef void (*OwnedFunction)();
   static void init(CallbackFunction function, ConnectFunction onConnect, RetireFunction onRetire,
                    const String* ids, uint8_t count, bool legacyIds, const String& board);
   static void poll();
@@ -62,6 +68,8 @@ public:
   static bool isRetired();
   static bool isConnected();
   static String brokerName();
+  static void onOwned(OwnedFunction function);
+  static void clearStates();
   static bool announceReset(unsigned long waitTime);
 };
 

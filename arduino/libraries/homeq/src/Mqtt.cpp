@@ -7,6 +7,9 @@ const time_t validTime = 1700000000;
 const uint16_t keepAliveSeconds = 10;
 const uint16_t brokerPort = 8883;
 const size_t maxPayload = 512;
+const char* const unreadBoardId = "000000000000";
+const uint16_t packetSize = maxPayload + 128;
+const uint32_t disconnectWait = 250;
 #ifdef ESP8266
 const uint16_t tlsBufferSize = 1024;
 bool tlsSized = false;
@@ -15,6 +18,7 @@ bool tlsSized = false;
 Mqtt::CallbackFunction mqttCallback;
 Mqtt::ConnectFunction connectCallback;
 Mqtt::RetireFunction retireCallback;
+Mqtt::OwnedFunction ownedCallback = nullptr;
 WiFiClientSecure secureClient;
 #ifdef ESP8266
 BearSSL::Session tlsSession;
@@ -26,7 +30,7 @@ PubSubClient client(secureClient);
 
 void receive(char* topic, byte* payload, unsigned int length) {
   if (length == 0) return;
-  StaticJsonDocument<512> doc;
+  StaticJsonDocument<Mqtt::requestSize> doc;
   DeserializationError error = deserializeJson(doc, payload, length);
   if (error) {
     Serial.print("json deserialize failed: ");
@@ -160,6 +164,7 @@ void Mqtt::init(CallbackFunction function, ConnectFunction onConnect, RetireFunc
   secureClient.setCACert(trustAnchors.c_str());
 #endif
   client.setServer(broker.c_str(), brokerPort);
+  client.setBufferSize(packetSize);
   client.setSocketTimeout(5);
   client.setKeepAlive(keepAliveSeconds);
   mqttCallback = function;
@@ -209,8 +214,22 @@ bool Mqtt::announceReset(unsigned long waitTime) {
   }
   client.loop();
   client.disconnect();
-  delay(250);
+  delay(disconnectWait);
   return sent;
+}
+
+void Mqtt::onOwned(OwnedFunction function) {
+  ownedCallback = function;
+}
+
+void Mqtt::clearStates() {
+  if (retired || !isConnected()) return;
+  for (uint8_t i = 0; i < channelCount; i++) {
+    client.publish(stateTopics[i].c_str(), (const uint8_t*)nullptr, 0, true);
+  }
+  client.loop();
+  client.disconnect();
+  delay(disconnectWait);
 }
 
 void Mqtt::keepNewBroker() {
@@ -247,7 +266,11 @@ void Mqtt::poll() {
 void Mqtt::handleMessage(const char* topic, JsonDocument& doc) {
   if (channelOf(ownerTopics, topic) >= 0) {
     const char* owner = doc["board"] | "";
-    if (owner[0] == '\0' || boardId == owner || retired) return;
+    if (owner[0] == '\0' || retired) return;
+    if (boardId == owner || strcmp(owner, unreadBoardId) == 0) {
+      if (ownedCallback != nullptr) ownedCallback();
+      return;
+    }
     Serial.printf("owned by board %s, retiring\n", owner);
     String newOwner = owner;
     retired = true;

@@ -16,6 +16,11 @@ const Board board = {
   .defaultType = DeviceType::LIGHT,
   .temperaturePin = 35,
   .maxTemperature = 80,
+  .meter = MeterType::ADE7953,
+  .meterRxSda = 26,
+  .meterTxScl = 25,
+  .maxCurrent = 10,
+  .maxTotalCurrent = 16,
 };
 
 void setup() {

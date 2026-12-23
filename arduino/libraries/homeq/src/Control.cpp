@@ -23,10 +23,11 @@ void Control::init(const Board& b) {
     buttonChanged = millis();
   }
   for (uint8_t i = 0; i < board->channels; i++) {
-    pinMode(board->relays[i], OUTPUT);
+    if (board->dimmer == nullptr) pinMode(board->relays[i], OUTPUT);
     pinMode(board->inputs[i], board->inputMode);
     relaySet(i, false);
   }
+  if (board->dimmer != nullptr) pinMode(board->dimmer->secondInput, board->inputMode);
   ledOff();
 }
 
@@ -48,7 +49,7 @@ void Control::relaySet(const uint8_t& i, bool on) {
   portENTER_CRITICAL(&relayMux);
 #endif
   if (!on || !blocked) {
-    digitalWrite(board->relays[i], on ? HIGH : LOW);
+    if (board->dimmer == nullptr) digitalWrite(board->relays[i], on ? HIGH : LOW);
     relayStates[i] = on;
   }
 #ifndef ESP8266
@@ -81,7 +82,9 @@ uint8_t Control::channelCount() {
 }
 
 bool Control::isInputActive(const uint8_t& i) {
-  return digitalRead(board->inputs[i]) == board->inputActive;
+  bool active = digitalRead(board->inputs[i]) == board->inputActive;
+  if (board->dimmer == nullptr) return active;
+  return active != (digitalRead(board->dimmer->secondInput) == board->inputActive);
 }
 
 void Control::restart() {

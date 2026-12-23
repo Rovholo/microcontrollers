@@ -1,4 +1,5 @@
 #include "Http.h"
+#include "Mqtt.h"
 #include "SetupCipher.h"
 #ifdef ESP8266
 #include <bearssl/bearssl_hmac.h>
@@ -248,7 +249,7 @@ void handleRequest() {
     server.send(401, JSON_CONTENT_TYPE, FAILURE_JSON);
     return;
   }
-  StaticJsonDocument<512> doc;
+  StaticJsonDocument<Mqtt::requestSize> doc;
   DeserializationError error = deserializeJson(doc, body);
   if (error) {
     server.send(400, JSON_CONTENT_TYPE, FAILURE_JSON);

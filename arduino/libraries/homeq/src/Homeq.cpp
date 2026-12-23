@@ -8,15 +8,21 @@
 #include "BleSetup.h"
 #include "SetupCipher.h"
 #include "Thermal.h"
+#include "Meter.h"
+#include "Dimmer.h"
 #include <ArduinoJson.h>
 #include <Ticker.h>
 #include <time.h>
+#ifndef ESP8266
+#include <esp_mac.h>
+#endif
 
 namespace {
 const String action = "action";
 const String status = "status";
 const String mode = "mode";
 const String operate = "operate";
+const String toggle = "toggle";
 const String on = "on";
 const String off = "off";
 const String closedStatus = "closed";
@@ -39,6 +45,7 @@ const uint8_t recentIdCount = 8;
 const unsigned long repeatTime = 10 * 1000;
 const unsigned long remoteCauseTime = 60 * 1000;
 const unsigned long resetAnnounceTime = 5000;
+const unsigned long unsavedTime = 3 * 60 * 1000;
 const time_t validTime = 1700000000;
 const String causeKey = "cause";
 const String brokerKey = "broker";
@@ -47,6 +54,7 @@ const String timeKey = "ts";
 const String remoteCause = "remote";
 const String inputCause = "input";
 const String overheatCause = "overheat";
+const String overpowerCause = "overpower";
 const String overheatedKey = "overheated";
 const String homeAssistantKey = "homeAssistant";
 const String homeAssistantEnabledKey = "homeAssistantEnabled";
@@ -55,6 +63,17 @@ const String toggleMode = "toggle";
 const String followMode = "follow";
 const char toggleCode = 'T';
 const char followCode = 'F';
+const String brightnessKey = "brightness";
+const String successKey = "success";
+const String calibrateAction = "calibrate";
+const char* const uncalibratedKey = "uncalibrated";
+const char* const calibrationKey = "calibration";
+const char* const progressKey = "progress";
+const char* const flagsKey = "flags";
+const char* const errorsKey = "errors";
+const String calibrationAborted = "cal_abort:";
+const unsigned long brightnessReportTime = 700;
+const unsigned long brightnessSaveTime = 5000;
 const unsigned long garageCommandGuard = 15 * 1000;
 const unsigned long memoryLogTime = 10UL * 60 * 1000;
 const unsigned long mqttStuckTime = 10UL * 60 * 1000;
@@ -73,6 +92,8 @@ DeviceType* channelTypes = nullptr;
 uint8_t channelCount = 0;
 bool legacyIds = false;
 bool retired = false;
+bool unsaved = false;
+unsigned long unsavedTimer = 0;
 unsigned long blinkTimer = 0;
 unsigned long memoryTimer = 0;
 String* prevStatuses;
@@ -88,6 +109,10 @@ volatile bool* switchFlips;
 volatile bool* followModes;
 Ticker switchTicker;
 String savedLights;
+uint8_t seenBrightness = Dimmer::maxBrightness;
+uint8_t reportedBrightness = Dimmer::maxBrightness;
+uint8_t savedBrightness = Dimmer::maxBrightness;
+unsigned long brightnessTimer = 0;
 String recentIds[recentIdCount];
 unsigned long recentIdTimers[recentIdCount];
 uint8_t recentIdIndex = 0;
@@ -105,6 +130,10 @@ bool parseType(const String& value, DeviceType& type) {
   return true;
 }
 
+bool isAllowedType(DeviceType type) {
+  return board->dimmer == nullptr || type == DeviceType::LIGHT;
+}
+
 String typeName(DeviceType type) {
   switch (type) {
     case DeviceType::LIGHT: return lightType;
@@ -114,10 +143,18 @@ String typeName(DeviceType type) {
 }
 
 String readBoardId() {
+#ifdef ESP8266
   String mac = WiFi.macAddress();
   mac.replace(":", "");
   mac.toLowerCase();
   return mac;
+#else
+  uint8_t mac[6] = {};
+  esp_read_mac(mac, ESP_MAC_WIFI_STA);
+  char id[13];
+  snprintf(id, sizeof(id), "%02x%02x%02x%02x%02x%02x", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+  return String(id);
+#endif
 }
 
 DeviceType storedType() {
@@ -163,7 +200,7 @@ bool readChannels(JsonDocument& doc, String& stored, String& firstId) {
     String id = doc["id"] | "";
     String type = doc[Persistence::TYPE] | "";
     DeviceType parsed;
-    if (id.isEmpty() || (!type.isEmpty() && !parseType(type, parsed))) return false;
+    if (id.isEmpty() || (!type.isEmpty() && (!parseType(type, parsed) || !isAllowedType(parsed)))) return false;
     stored = id + "|" + (type.isEmpty() ? typeName(board->defaultType) : type);
     firstId = id;
     return true;
@@ -174,7 +211,7 @@ bool readChannels(JsonDocument& doc, String& stored, String& firstId) {
     String id = channel["id"] | "";
     String type = channel["type"] | "";
     DeviceType parsed;
-    if (id.isEmpty() || id.indexOf(',') >= 0 || id.indexOf('|') >= 0 || !parseType(type, parsed)) return false;
+    if (id.isEmpty() || id.indexOf(',') >= 0 || id.indexOf('|') >= 0 || !parseType(type, parsed) || !isAllowedType(parsed)) return false;
     if (stored.isEmpty()) firstId = id;
     if (!stored.isEmpty()) stored += ",";
     stored += id + "|" + type;
@@ -206,6 +243,11 @@ void handleCredential(JsonDocument& doc) {
     Persistence::set(Persistence::MQTT_PASSWORD, doc[Persistence::MQTT_PASSWORD]);
     Persistence::set(Persistence::SECRET, secret);
     Persistence::set(Persistence::CHANNELS, channels);
+    if (doc[Persistence::UNDO_UNSAVED] | false) {
+      Persistence::set(Persistence::UNDO_UNSAVED, String(true));
+    } else {
+      Persistence::remove(Persistence::UNDO_UNSAVED);
+    }
     Persistence::set(Persistence::ACTIVE, String(true));
     Persistence::save();
   }
@@ -221,6 +263,22 @@ String readStatus(const uint8_t& i) {
 
 String confirmedStatus(const uint8_t& i) {
   return channelTypes[i] == DeviceType::LIGHT ? readStatus(i) : stableStatuses[i];
+}
+
+bool isDimmable(const uint8_t& i) {
+  return board->dimmer != nullptr && channelTypes[i] == DeviceType::LIGHT;
+}
+
+void addBrightness(JsonDocument& doc, const uint8_t& i) {
+  if (isDimmable(i)) doc[brightnessKey] = Dimmer::brightness();
+}
+
+void addCalibration(JsonDocument& doc) {
+  if (Dimmer::isUncalibrated()) doc.createNestedArray(flagsKey).add(uncalibratedKey);
+  int8_t progress = Dimmer::calibrationProgress();
+  if (progress != Dimmer::notCalibrating) doc.createNestedObject(calibrationKey)[progressKey] = progress;
+  const char* error = Dimmer::calibrationError();
+  if (error != nullptr) doc.createNestedArray(errorsKey).add(calibrationAborted + error);
 }
 
 time_t clockTime() {
@@ -271,6 +329,30 @@ void restoreLights() {
   }
 }
 
+void restoreBrightness() {
+  if (board->dimmer == nullptr) return;
+  savedBrightness = Persistence::getBrightness(Dimmer::maxBrightness);
+  seenBrightness = savedBrightness;
+  reportedBrightness = savedBrightness;
+  Dimmer::setBrightness(savedBrightness);
+}
+
+bool setBrightness(const uint8_t& i, JsonVariantConst value) {
+  if (!isDimmable(i) || !value.is<float>() || !Dimmer::isReady() || Dimmer::isUncalibrated()) return false;
+  Dimmer::setBrightness(constrain(lroundf(value.as<float>()), Dimmer::minBrightness, Dimmer::maxBrightness));
+  if (!Control::isRelayOn(i)) markRemote(i);
+  setLight(i, true);
+  return true;
+}
+
+bool calibrate(const uint8_t& i) {
+  if (!isDimmable(i) || !Dimmer::isReady()) return false;
+  if (Dimmer::calibrationProgress() != Dimmer::notCalibrating) return true;
+  if (Control::isRelayOn(i)) markRemote(i);
+  setLight(i, false);
+  return Dimmer::startCalibration();
+}
+
 void loadSwitchModes() {
   String stored = Persistence::get(Persistence::SWITCH_MODES);
   followModes = new volatile bool[channelCount];
@@ -292,6 +374,27 @@ bool setSwitchMode(const uint8_t& i, const String& mode) {
   return true;
 }
 
+void keepSetup() {
+  if (!unsaved) return;
+  unsaved = false;
+  Persistence::remove(Persistence::UNDO_UNSAVED);
+  Persistence::save();
+  Serial.println("saved in the app, keeping the setup");
+}
+
+void handleUnsaved() {
+  if (!unsaved) return;
+  if (!Mqtt::isConnected()) {
+    unsavedTimer = millis();
+    return;
+  }
+  if (millis() - unsavedTimer < unsavedTime) return;
+  Serial.println("never saved in the app, undoing the setup");
+  Mqtt::clearStates();
+  Persistence::clearJson();
+  Control::restart();
+}
+
 void runRequest(JsonDocument& doc, int16_t i) {
   Serial.printf("request for channel %d: ", i);
   serializeJson(doc, Serial);
@@ -301,14 +404,27 @@ void runRequest(JsonDocument& doc, int16_t i) {
   bool success = !retired && i >= 0 && i < channelCount;
   if (success) {
     DeviceType type = channelTypes[i];
-    if (Control::relaysBlocked() && (requested == operate || requested == on)) {
+    bool turnsOn = requested == on || ((requested == toggle || requested == operate) && !Control::isRelayOn(i));
+    if (Control::relaysBlocked() && (requested == operate || requested == on || requested == toggle ||
+                                     requested == brightnessKey || requested == calibrateAction)) {
       success = false;
+    } else if (isDimmable(i) && turnsOn && !Dimmer::isReady()) {
+      success = false;
+    } else if (requested == brightnessKey) {
+      success = setBrightness(i, doc[brightnessKey]);
+    } else if (requested == calibrateAction) {
+      success = calibrate(i);
     } else if (requested == status) {
     } else if (type == DeviceType::GARAGE_DOOR && requested == operate) {
       if (!isRepeat(msgId) && Control::relayPulse(i)) markRemote(i);
     } else if (type == DeviceType::LIGHT && (requested == on || requested == off)) {
       if (Control::isRelayOn(i) != (requested == on)) markRemote(i);
       setLight(i, requested == on);
+    } else if (type == DeviceType::LIGHT && (requested == toggle || requested == operate)) {
+      if (!isRepeat(msgId)) {
+        markRemote(i);
+        setLight(i, !Control::isRelayOn(i));
+      }
     } else {
       success = false;
     }
@@ -317,12 +433,18 @@ void runRequest(JsonDocument& doc, int16_t i) {
   if (!msgId.isEmpty()) doc["id"] = msgId;
   doc["success"] = success;
   if (Control::relaysBlocked()) doc[overheatedKey] = true;
-  if (success) doc[status] = confirmedStatus(i);
+  if (success) {
+    doc[status] = confirmedStatus(i);
+    addBrightness(doc, i);
+  } else if (requested == brightnessKey && Dimmer::isUncalibrated()) {
+    doc[uncalibratedKey] = true;
+  }
   if (success && requested == status) {
     doc[brokerKey] = Mqtt::brokerName();
     doc[mqttKey] = Mqtt::isConnected();
     doc[homeAssistantKey] = LocalMqtt::isConnected();
     doc[homeAssistantEnabledKey] = LocalMqtt::isAllowed();
+    if (isDimmable(i)) addCalibration(doc);
   }
 }
 
@@ -339,7 +461,15 @@ void handleLocalCommand(uint8_t i, const String& command) {
   runRequest(doc, i);
 }
 
+void handleLocalBrightness(uint8_t percent) {
+  StaticJsonDocument<256> doc;
+  doc[action] = brightnessKey;
+  doc[brightnessKey] = percent;
+  runRequest(doc, 0);
+}
+
 void handleMqttRequest(JsonDocument& doc, uint8_t i) {
+  keepSetup();
   runRequest(doc, i);
 }
 
@@ -357,6 +487,7 @@ int16_t requestedChannel(JsonDocument& doc) {
 }
 
 void handleHttpRequest(JsonDocument& doc) {
+  keepSetup();
   runRequest(doc, requestedChannel(doc));
 }
 
@@ -431,14 +562,25 @@ void sampleInputs() {
   }
 }
 
+void handleOverload() {
+  uint8_t tripped = Meter::takeTripped() | (Dimmer::takeTripped() ? 1 : 0);
+  if (tripped == 0) return;
+  for (uint8_t i = 0; i < channelCount; i++) {
+    if (tripped & (1 << i)) causes[i] = overpowerCause;
+  }
+  saveLights();
+}
+
 void handleStatusChanges() {
   sampleInputs();
+  handleOverload();
   for (uint8_t i = 0; i < channelCount; i++) {
     String current = stableStatuses[i];
     if (current == prevStatuses[i]) continue;
     StaticJsonDocument<256> doc;
     doc[status] = current;
     doc["prevStatus"] = prevStatuses[i];
+    addBrightness(doc, i);
     doc[causeKey] = changeCause(i);
     if (changeTimes[i] > 0) doc[timeKey] = (unsigned long)changeTimes[i];
     if (Mqtt::sendState(doc, i)) {
@@ -447,12 +589,36 @@ void handleStatusChanges() {
   }
 }
 
+void handleBrightness() {
+  if (board->dimmer == nullptr) return;
+  uint8_t current = Dimmer::brightness();
+  if (current != seenBrightness) {
+    seenBrightness = current;
+    brightnessTimer = millis();
+    return;
+  }
+  unsigned long steadyTime = millis() - brightnessTimer;
+  if (current != savedBrightness && steadyTime >= brightnessSaveTime) {
+    Persistence::saveBrightness(current);
+    savedBrightness = current;
+  }
+  if (current == reportedBrightness || steadyTime < brightnessReportTime) return;
+  StaticJsonDocument<256> doc;
+  doc[successKey] = true;
+  doc[status] = confirmedStatus(0);
+  addBrightness(doc, 0);
+  time_t now = clockTime();
+  if (now > 0) doc[timeKey] = (unsigned long)now;
+  if (Mqtt::sendState(doc, 0)) reportedBrightness = current;
+}
+
 void handleHomeAssistant() {
   if (Http::takeHomeAssistantChange()) LocalMqtt::configure();
   LocalMqtt::poll();
   for (uint8_t i = 0; i < channelCount; i++) {
     LocalMqtt::syncState(i, stableStatuses[i]);
   }
+  if (board->dimmer != nullptr) LocalMqtt::syncBrightness(Dimmer::brightness());
   LocalMqtt::syncTemperature(Thermal::temperature(), Control::relaysBlocked());
 }
 
@@ -522,6 +688,7 @@ void onMqttConnect(bool firstConnect) {
     doc[status] = current;
     if (firstConnect) prevStatuses[i] = current;
     doc[mode] = "connect";
+    addBrightness(doc, i);
     time_t now = clockTime();
     if (now > 0) doc[timeKey] = (unsigned long)now;
     Mqtt::sendState(doc, i);
@@ -557,6 +724,7 @@ void provision() {
   about["channels"] = board->channels;
   about["board"] = boardId;
   about["key"] = SetupCipher::publicKey();
+  about[Persistence::UNDO_UNSAVED] = true;
   String aboutJson;
   serializeJson(about, aboutJson);
   Http::setAbout(aboutJson);
@@ -590,16 +758,20 @@ void Homeq::begin(const Board& b) {
   Control::init(b);
   Thermal::init(b);
   Control::blockRelays(Thermal::isOverheated());
+  Meter::begin(b);
   boardId = readBoardId();
   Serial.printf("board %s\n", boardId.c_str());
 
   if (Persistence::get(Persistence::ACTIVE).toInt() == 0) {
+    Dimmer::begin(b);
     provision();
     Lan::stationOnly();
     loadChannels();
   } else {
     loadChannels();
+    restoreBrightness();
     restoreLights();
+    Dimmer::begin(b);
     Lan::stationOnly();
     Lan::connectWifi(Persistence::get(Persistence::WIFI_SSID), Persistence::get(Persistence::WIFI_PASSWORD));
   }
@@ -632,8 +804,12 @@ void Homeq::begin(const Board& b) {
   }
   blinkTimer = millis();
   switchTicker.attach_ms(switchSampleTime, sampleSwitches);
+  unsaved = Persistence::has(Persistence::UNDO_UNSAVED);
+  unsavedTimer = millis();
+  Mqtt::onOwned(keepSetup);
   Mqtt::init(handleMqttRequest, onMqttConnect, onRetire, channelIds, legacyIds ? 1 : channelCount, legacyIds, boardId);
-  LocalMqtt::init(handleLocalCommand, boardId, channelTypes, channelCount, board->temperaturePin != 0);
+  if (board->dimmer != nullptr) LocalMqtt::onBrightness(handleLocalBrightness);
+  LocalMqtt::init(handleLocalCommand, boardId, channelTypes, channelCount, board->maxTemperature != 0);
   Serial.println("init done");
 }
 
@@ -645,7 +821,9 @@ void Homeq::loop() {
     Mqtt::poll();
     handleSwitches();
     handleStatusChanges();
+    handleBrightness();
     handleHomeAssistant();
+    handleUnsaved();
   }
   handleRecovery();
 }

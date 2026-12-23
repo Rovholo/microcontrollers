@@ -10,9 +10,11 @@ private:
 #ifdef ESP8266
   inline static const String psFileName = "Persistence.json";
   inline static const String lightsFileName = "Lights.txt";
+  inline static const String brightnessFileName = "Brightness.txt";
 #else
   inline static const String psFileName = "/Persistence.json";
   inline static const String lightsFileName = "/Lights.txt";
+  inline static const String brightnessFileName = "/Brightness.txt";
 #endif
   inline static const String tempSuffix = ".tmp";
   static const uint8_t mountAttempts = 3;
@@ -40,6 +42,7 @@ public:
   inline static const String CHANNELS = "channels";
   inline static const String LIGHTS = "lights";
   inline static const String SWITCH_MODES = "switchModes";
+  inline static const String UNDO_UNSAVED = "undoUnsaved";
   inline static const String HA_BROKER = "haBroker";
   inline static const String HA_PORT = "haPort";
   inline static const String HA_USER = "haUser";
@@ -57,6 +60,8 @@ public:
   static void persist(const String& key, const String& value);
   static String getLights();
   static void saveLights(const String& states);
+  static uint8_t getBrightness(uint8_t fallback);
+  static void saveBrightness(uint8_t percent);
 };
 
 #endif
