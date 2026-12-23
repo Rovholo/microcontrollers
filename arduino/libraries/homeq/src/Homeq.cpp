@@ -61,8 +61,13 @@ const String homeAssistantEnabledKey = "homeAssistantEnabled";
 const String switchModeKey = "switchMode";
 const String toggleMode = "toggle";
 const String followMode = "follow";
+const String buttonMode = "button";
 const char toggleCode = 'T';
 const char followCode = 'F';
+const char buttonCode = 'B';
+const char unknownCode = 0;
+const unsigned long dimHoldTime = 500;
+const unsigned long dimStepTime = 40;
 const String brightnessKey = "brightness";
 const String successKey = "success";
 const String calibrateAction = "calibrate";
@@ -106,7 +111,12 @@ time_t* changeTimes;
 volatile bool* switchStates;
 volatile uint8_t* switchCounts;
 volatile bool* switchFlips;
-volatile bool* followModes;
+volatile char* switchModes;
+volatile bool wallButtonDown = false;
+volatile bool wallButtonHeld = false;
+volatile unsigned long wallButtonTimer = 0;
+unsigned long dimTimer = 0;
+bool dimsUp = true;
 Ticker switchTicker;
 String savedLights;
 uint8_t seenBrightness = Dimmer::maxBrightness;
@@ -355,20 +365,28 @@ bool calibrate(const uint8_t& i) {
 
 void loadSwitchModes() {
   String stored = Persistence::get(Persistence::SWITCH_MODES);
-  followModes = new volatile bool[channelCount];
+  switchModes = new volatile char[channelCount];
   for (uint8_t i = 0; i < channelCount; i++) {
-    followModes[i] = stored != "null" && i < stored.length() && stored[i] == followCode;
+    char code = stored != "null" && i < stored.length() ? stored[i] : toggleCode;
+    switchModes[i] = code == followCode || code == buttonCode ? code : toggleCode;
   }
 }
 
+char switchCode(const String& mode) {
+  if (mode == toggleMode) return toggleCode;
+  if (mode == followMode) return followCode;
+  if (mode == buttonMode) return buttonCode;
+  return unknownCode;
+}
+
 bool setSwitchMode(const uint8_t& i, const String& mode) {
-  if (mode != toggleMode && mode != followMode) return false;
-  bool follow = mode == followMode;
-  if (followModes[i] == follow) return true;
-  followModes[i] = follow;
+  char code = switchCode(mode);
+  if (code == unknownCode) return false;
+  if (switchModes[i] == code) return true;
+  switchModes[i] = code;
   String codes;
   for (uint8_t c = 0; c < channelCount; c++) {
-    codes += followModes[c] ? followCode : toggleCode;
+    codes += (char)switchModes[c];
   }
   Persistence::persist(Persistence::SWITCH_MODES, codes);
   return true;
@@ -497,6 +515,20 @@ bool handleSwitchMode(JsonDocument& doc) {
   return setSwitchMode(i, doc[switchModeKey] | "");
 }
 
+bool changesLight(const uint8_t& i) {
+  if (switchModes[i] != buttonCode) return true;
+  if (!isDimmable(i)) return switchStates[i];
+  if (switchStates[i]) {
+    wallButtonTimer = millis();
+    wallButtonHeld = false;
+    wallButtonDown = true;
+    return false;
+  }
+  bool pressed = wallButtonDown && !wallButtonHeld;
+  wallButtonDown = false;
+  return pressed;
+}
+
 void sampleSwitches() {
   if (retired) return;
   for (uint8_t i = 0; i < channelCount; i++) {
@@ -509,7 +541,8 @@ void sampleSwitches() {
     if (switchCounts[i] < switchStableSamples) continue;
     switchStates[i] = !switchStates[i];
     switchCounts[i] = 0;
-    Control::relaySet(i, followModes[i] ? switchStates[i] : !Control::isRelayOn(i));
+    if (!changesLight(i)) continue;
+    Control::relaySet(i, switchModes[i] == followCode ? switchStates[i] : !Control::isRelayOn(i));
     switchFlips[i] = true;
   }
 }
@@ -523,6 +556,21 @@ void handleSwitches() {
     flipped = true;
   }
   if (flipped) saveLights();
+}
+
+void handleHeldButton() {
+  if (!wallButtonDown || switchModes[0] != buttonCode || !isDimmable(0) || !Control::isRelayOn(0)) return;
+  if (!Dimmer::isReady() || Dimmer::isUncalibrated() || Dimmer::calibrationProgress() != Dimmer::notCalibrating) return;
+  uint8_t level = Dimmer::brightness();
+  if (!wallButtonHeld) {
+    unsigned long pressedAt = wallButtonTimer;
+    if (millis() - pressedAt < dimHoldTime) return;
+    wallButtonHeld = true;
+    dimsUp = level <= Dimmer::minBrightness || (level < Dimmer::maxBrightness && !dimsUp);
+  }
+  if (millis() - dimTimer < dimStepTime || level == (dimsUp ? Dimmer::maxBrightness : Dimmer::minBrightness)) return;
+  dimTimer = millis();
+  Dimmer::setBrightness(dimsUp ? level + 1 : level - 1);
 }
 
 void handleTemperature() {
@@ -820,6 +868,7 @@ void Homeq::loop() {
     handleTemperature();
     Mqtt::poll();
     handleSwitches();
+    handleHeldButton();
     handleStatusChanges();
     handleBrightness();
     handleHomeAssistant();
